@@ -69,7 +69,7 @@ function lsofPaths(pid) {
 
 function sqliteQuery(db, sql) {
   if (!existsSync(db)) return { code: 1, stdout: "", stderr: "missing db" };
-  return runCmd("sqlite3", ["-readonly", "-cmd", ".timeout 1000", db, sql]);
+  return runCmd("sqlite3", ["-cmd", ".timeout 2000", "-cmd", "PRAGMA query_only=ON;", db, sql]);
 }
 
 function pickByTime(items, start, maxDeltaMs = 15000) {
@@ -377,7 +377,7 @@ export function readLastAssistantFromSession(session) {
 
 function sqliteJson(db, sql) {
   if (!existsSync(db)) return [];
-  const r = runCmd("sqlite3", ["-readonly", "-json", "-cmd", ".timeout 1000", db, sql]);
+  const r = runCmd("sqlite3", ["-json", "-cmd", ".timeout 2000", "-cmd", "PRAGMA query_only=ON;", db, sql]);
   if (r.code !== 0 || !r.stdout.trim()) return [];
   try {
     const parsed = JSON.parse(r.stdout);
