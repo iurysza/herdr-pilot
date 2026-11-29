@@ -1,6 +1,6 @@
 // Herdr Leader: fast harness-agnostic chord palette, categorized skill picker, and Plannotator launcher.
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import {
   theme,
@@ -34,6 +34,26 @@ const MOD = "mods/leader";
 const SKILL_ROW_H = 44;
 const SKILL_LIST_H = 340;
 const CACHE_TTL_MS = 15000;
+
+const HARNESS_ICONS = {
+  agy: { icon: "icons/antigravity.svg", tint: false },
+  claude: { icon: "icons/claude.svg", tint: false },
+  codex: { icon: "icons/codex.svg", tint: false },
+  pi: { icon: "icons/pi.svg", tint: true },
+  cursor: { icon: "icons/cursor.svg", tint: true },
+  opencode: { icon: "icons/opencode.svg", tint: true },
+  shell: { icon: "icons/shell.svg", tint: true },
+};
+
+function renderHarnessMark(program, agentId, size, color) {
+  const spec = program?.icon ? program : (HARNESS_ICONS[agentId] ?? HARNESS_ICONS.shell);
+  if (spec.icon) {
+    return spec.tint
+      ? svg(spec.icon).size(size).flex_none().text_color(color)
+      : image(spec.icon).w(size).h(size).flex_none();
+  }
+  return svg(`${MOD}/icons/terminal.svg`).size(size).flex_none().text_color(color);
+}
 
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
@@ -110,6 +130,7 @@ export default class Leader extends View {
       pane: f?.pane ?? paneEntry?.pane ?? null,
       cwd: f?.cwd ?? paneEntry?.cwd ?? termEntry?.cwd ?? "",
       agent: detectAgent(termEntry ?? null, agentEntry ?? paneEntry ?? null),
+      program: agentEntry?.program ?? paneEntry?.program ?? termEntry?.program ?? null,
     };
 
     const cached = skillCache().get(`${this.target.agent}:${this.target.cwd}`);
@@ -569,7 +590,6 @@ export default class Leader extends View {
 
   renderHeader(t) {
     const agentMeta = AGENTS[this.target.agent] ?? AGENTS.shell;
-    const toneColor = t[agentMeta.tone] ?? t.dim;
     const parts = ["Leader"];
     if (this.mode === "picker") {
       parts.push(this.pickerMode === "writing" ? "Writing style" : "Skills");
@@ -635,14 +655,14 @@ export default class Leader extends View {
           )
           .child(
             h_flex()
-              .h(22)
-              .px(8)
-              .gap(5)
+              .size(24)
+              .flex_none()
               .items_center()
-              .rounded(999)
-              .bg(alpha(toneColor, "1a"))
-              .child(svg(`${MOD}/icons/terminal.svg`).size(11).flex_none().text_color(toneColor))
-              .child(div().text_size(11).font_medium().text_color(toneColor).child(agentMeta.label)),
+              .justify_center()
+              .rounded(6)
+              .bg(alpha(t.foreground, "0a"))
+              .accessibility_label(agentMeta.label)
+              .child(renderHarnessMark(this.target.program, this.target.agent, 15, t.muted)),
           ),
       );
   }
