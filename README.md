@@ -1,41 +1,94 @@
-# herdr-pilot (Pilot)
+<p align="center">
+  <img src="./assets/banner.png" alt="Herdr Pilot dark header banner with compass icon" width="100%">
+</p>
 
-Native GPUI chord palette, categorized skill picker, standalone cross-harness session search, and Plannotator launcher for [Herdr App](https://herdr.dev) that works over any coding agent harness.
+<h1 align="center">Herdr Pilot</h1>
+
+<p align="center">Native GPUI chord palette, categorized skill picker, cross-harness session search and Plannotator launcher for Herdr App.</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b5cf6" alt="MIT licence"></a>
+  <a href="https://herdr.dev"><img src="https://img.shields.io/badge/Herdr%20App-GPUI%20mod-a78bfa" alt="Herdr App GPUI mod"></a>
+  <img src="https://img.shields.io/badge/Node-22.5%2B%20node%3Asqlite-7c3aed" alt="Node 22.5 or newer">
+  <img src="https://img.shields.io/badge/agents-6%20harnesses-6d28d9" alt="Supports 6 coding agents">
+</p>
+
+Herdr Pilot is a standalone [Herdr App](https://herdr.dev) overlay (`Cmd+Shift+K`) and session-search CLI (`bin/pilot-sessions`). It detects the focused coding agent terminal and adapts skill directories, skill syntax, session commands, resume commands and last-response extraction across Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode and plain shells.
+
+## Why this exists
+
+Every coding agent uses its own skill syntax (`/skill:`, `/`, `$`), its own session store format and its own resume flags. Pilot puts one fast keyboard-first palette in front of all 6 harnesses, backed by a zero-dependency SQLite FTS5 index so you can search thousands of past chats in milliseconds and resume any of them with one key.
+
+## How it works
+
+```mermaid
+flowchart LR
+  Key["Cmd+Shift+K"] --> Palette["Pilot GPUI overlay<br/>mod/pilot/main.js"]
+  Palette -->|"k"| Skills["Fuzzy skill picker<br/>insert, send, $EDITOR, Files"]
+  Palette -->|"c / s s"| Index["SQLite FTS5 index<br/>~/.cache/pilot/sessions.sqlite"]
+  Palette -->|"r / a / p"| Bridge["Detached Plannotator bridge<br/>hc send feedback"]
+  Palette -->|"y / w"| Extract["session-extract.mjs<br/>copy or save last reply"]
+```
+
+- Single-key chords work straight from the home menu, alongside arrow keys, `Ctrl+H/J/K/L`, `Ctrl+N/P` and Vim `h/j/k/l` where no chord claims the key. `Esc` steps back one screen and closes from home.
+- **Skills** (`k`) fuzzy-searches project and global skill folders with live `SKILL.md` previews and an auto-centering category bar (`Tab` / `Shift+Tab`). `Enter` inserts, `Cmd+Enter` sends, `Ctrl+O` opens in Herdr Files and `Shift+Enter` opens `$EDITOR` (terminal editors inside a Herdr floating overlay, GUI editors like VS Code, Cursor or Zed directly).
+- **Chats** (`c`) runs BM25 full-text search across all 6 harnesses from `~/.cache/pilot/sessions.sqlite` (using Node's built-in `node:sqlite`, no external packages or background daemon). `Tab` / `Shift+Tab` cycles scope (folder, harness, all chats), `Enter` resumes in a new tab and `Shift+Enter` splits right.
+- **Plannotator** (`r`, `a`, `p`) spawns a detached bridge (`plannotator-bridge.mjs`) so closing the Herdr overlay never interrupts a browser review or annotation session. Returned feedback posts back to the focused terminal via `hc send`.
 
 ## Supported harnesses
 
-Detects the focused terminal automatically and adapts skill directories, skill syntax, session commands, resume commands, and last-response extraction for:
+| Harness | Skill syntax | Resume command | Session commands |
+| --- | --- | --- | --- |
+| Pi | `/skill:<name> ` | `pi --session <file\|id>` | `/new`, `/compact`, `/quit` |
+| Claude Code | `/<name> ` | `claude --resume <id>` | `/clear`, `/compact`, `/exit` |
+| Codex | `$<name> ` | `codex resume <id>` | `/new`, `/compact`, `/exit` |
+| Antigravity CLI (`agy`) | `/<name> ` | `agy --resume <id>` | `/new`, `/compact`, `/exit` |
+| Cursor | `/<name> ` | `agent --resume <id>` | `/new`, `/compact`, `/exit` |
+| OpenCode | `/<name> ` | `opencode -s <id>` | `/new`, `/compact`, `/exit` |
+| Shell (fallback) | `/<name> ` | Searches and resumes all 6 harnesses | None |
 
-- **Pi** (`/skill:<name> `)
-- **Claude Code** (`/<name> `)
-- **Codex** (`$<name> `)
-- **Antigravity CLI (`agy`)** (`/<name> `)
-- **Cursor** (`/<name> `)
-- **OpenCode** (`/<name> `)
-- **Shell** fallback
+## Shortcuts and chords
 
-## Shortcut & chords (`Cmd+Shift+K`)
+| Key | Action | Details |
+| --- | --- | --- |
+| `Cmd+Shift+K` | Open Pilot | Opens the overlay for the focused terminal |
+| `k` | Skills | Fuzzy search with `Tab` / `Shift+Tab` categories, `Enter` insert, `Cmd+Enter` send, `Shift+Enter` `$EDITOR`, `Ctrl+O` Herdr Files |
+| `c` | Chats | Full-text BM25 search with highlighted snippets, `Tab` / `Shift+Tab` scope cycling, `Enter` resume in new tab, `Shift+Enter` split right |
+| `r` | Review | Launches `plannotator review --json` for the focused workspace |
+| `a` | Annotate last | Extracts the latest assistant reply and runs `plannotator annotate-last --stdin --json` |
+| `p` | Plannotator submenu | Diff modes (`r` default, `u` uncommitted, `c` last commit, `b` branch, `m` merge-base), plus `i` Inbox and `a` Archive |
+| `y` | Copy last response | Copies the latest assistant reply to the clipboard |
+| `w` | Save last response | Writes the reply to `ai-artifacts/chat/<timestamp>-<agent>.md` and opens it in Herdr Files |
+| `s` | Session submenu | `s` Resume session, `n` New session, `c` Compact and `q` Exit agent |
+| `Esc` | Back / Close | Steps back one view; closes Pilot from the home menu |
 
-Press a chord letter directly (or navigate with `Ctrl+H/J/K/L`, arrow keys, and Vim `h/j/k/l` where no chord claims the key):
+## Standalone CLI
 
-| Key | Action |
-| --- | --- |
-| `k` | **Skills** — split-pane fuzzy picker with auto-centering category bar (`Tab` / `Shift+Tab`), live `SKILL.md` preview, `Enter` inserts, `Cmd+Enter` sends, `Shift+Enter` opens in `$EDITOR` (Herdr floating overlay for terminal editors, direct launch for VS Code / Cursor / Zed), `Ctrl+O` opens in Herdr Files |
-| `c` | **Chats** — standalone incremental SQLite FTS5 search (`~/.cache/pilot/sessions.sqlite`) across all 6 harnesses with highlighted match snippets and one-key `Enter` resume |
-| `r` | **Plannotator Review** — opens browser diff review for the focused workspace and sends returned feedback straight back to the agent |
-| `a` | **Plannotator Annotate last** — extracts the latest assistant message from any of the 6 harnesses, opens `plannotator annotate-last --stdin`, and sends annotations back to the agent |
-| `p` | **Plannotator…** — diff modes (`u` uncommitted, `c` last commit, `b` branch, `m` merge-base), `i` Inbox, `a` Archive |
-| `y` | **Copy last response** — copies latest assistant reply to clipboard |
-| `w` | **Save last response** — writes latest assistant reply to `ai-artifacts/chat/` and opens it in Files |
-| `s` | **Session…** — **Resume session** (`s` — searchable GPUI picker across all 6 harnesses; `Enter` opens a new tab, `Shift+Enter` splits right, `Tab` cycles scope), New (`n`), Compact (`c`), Exit (`q`) |
+`bin/pilot-sessions` exposes the incremental SQLite FTS5 index to any shell or agent as JSON (requires Node 22.5+):
+
+```sh
+./bin/pilot-sessions sync                                  # incrementally index all 6 harnesses
+./bin/pilot-sessions search "plannotator"                  # BM25 search with «highlighted» snippets
+./bin/pilot-sessions search --query "overlay" --agent pi   # filter by harness (--cwd also supported)
+./bin/pilot-sessions list --agent agy --limit 20           # list recent sessions
+./bin/pilot-sessions stats                                 # counts per harness and database size
+```
+
+Each `list` and `search` call runs an 80 ms incremental sync (up to 30 recent changes) and spawns a detached background backfill if older transcripts remain unindexed. Pass `--no-sync` to skip syncing or `--db <path>` to target another database file.
 
 ## Install
 
+Requires Herdr App and Node 22.5 or newer (for built-in `node:sqlite`).
+
+Clone this repository and symlink `mod/pilot` into `~/.config/herdr-app/mods/pilot`:
+
 ```sh
-ln -s ~/dev/personal/tools/herdr-pilot/mod/pilot ~/.config/herdr-app/mods/pilot
+git clone https://github.com/iurysza/herdr-pilot
+mkdir -p ~/.config/herdr-app/mods
+ln -s "$(pwd)/herdr-pilot/mod/pilot" ~/.config/herdr-app/mods/pilot
 ```
 
-Add `"cmd-shift-k": "mod.open:pilot"` to `~/.config/herdr-app/keys.json` under `"global"` (and `"layout:herdr-t3"` if used), plus:
+Add `"cmd-shift-k": "mod.open:pilot"` under `"global"` (and `"layout:herdr-t3"` if you use Herdr Inbox) in `~/.config/herdr-app/keys.json`, plus the `mod:pilot` bindings required for `Esc` back navigation and `Tab` cycling:
 
 ```json
 "mod:pilot": {
@@ -47,20 +100,19 @@ Add `"cmd-shift-k": "mod.open:pilot"` to `~/.config/herdr-app/keys.json` under `
 }
 ```
 
-## Standalone CLI
+## Architecture
 
-`bin/pilot-sessions` exposes the incremental FTS5 index from any terminal or agent (JSON output):
-
-```sh
-./bin/pilot-sessions sync                 # incrementally index all 6 harnesses
-./bin/pilot-sessions search "plannotator" # BM25 full-text search with «highlighted» snippets
-./bin/pilot-sessions list --agent agy     # recent sessions
-./bin/pilot-sessions stats                # counts per harness & DB size
-```
+Start with the [Herdr Pilot knowledge base](./ai-artifacts/_index.md). It maps the [domain language](./ai-artifacts/CONTEXT.md) and [runtime architecture](./ai-artifacts/architecture.md), covering the host key routing for `Esc`/`Tab`, the 6-harness adapters, the standalone FTS5 index, the detached Plannotator bridge and smart `$EDITOR` dispatch.
 
 ## Checks
+
+Run the pure Node unit suite and validate the mod with Herdr App:
 
 ```sh
 node mod/pilot/check-pilot.cjs
 herdr-app check ~/.config/herdr-app/mods/pilot
 ```
+
+## Licence
+
+[MIT](./LICENSE)
