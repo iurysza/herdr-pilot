@@ -17,6 +17,7 @@ import {
   notify,
   closeOverlay,
   props,
+  nextCommand,
 } from "herdr";
 import {
   AGENTS,
@@ -113,6 +114,7 @@ export default class Leader extends View {
     this.skillIndex = 0;
     this.skillScrollTop = 0;
     this.acting = false;
+    this.lastBackAt = 0;
 
     // Capture the focused terminal target once when the popup opens.
     const f = focused();
@@ -152,6 +154,12 @@ export default class Leader extends View {
 
     if (!checking()) {
       this.hydrateTargetAndSkills(cx);
+      cx.spawn(async (cx) => {
+        for (;;) {
+          const cmd = await nextCommand();
+          if (cmd === "back") this.goBack(cx);
+        }
+      });
     }
   }
 
@@ -272,6 +280,9 @@ export default class Leader extends View {
   }
 
   goBack(cx) {
+    const now = Date.now();
+    if (now - this.lastBackAt < 50) return;
+    this.lastBackAt = now;
     if (this.mode === "picker") {
       this.leavePicker(cx);
       return;
@@ -279,6 +290,7 @@ export default class Leader extends View {
     if (this.groupStack.length > 0) {
       this.groupStack.pop();
       this.menuIndex = 0;
+      this.menuFocus.focus();
       cx.notify();
       return;
     }
@@ -1161,8 +1173,6 @@ export default class Leader extends View {
             ["esc", "back"],
           ]
         : [
-            ["hjkl", "nav"],
-            ["a-z", "jump"],
             ["↵", "select"],
             ["esc", this.groupStack.length ? "back" : "close"],
           ];

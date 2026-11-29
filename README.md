@@ -34,7 +34,7 @@ Use Vim keys (`h`/`j`/`k`/`l`) or arrows to navigate menus (`h` back/close, `l` 
 ln -s ~/dev/personal/tools/herdr-leader/mod/leader ~/.config/herdr-app/mods/leader
 ```
 
-Add `"cmd-shift-k": "mod.open:leader"` to `~/.config/herdr-app/keys.json` under `"global"` (and `"mod:leader": { "cmd-w": "overlay.close", "cmd-shift-w": "overlay.close" }`).
+Add `"cmd-shift-k": "mod.open:leader"` to `~/.config/herdr-app/keys.json` under `"global"` (and `"mod:leader": { "escape": "leader.back", "cmd-w": "overlay.close", "cmd-shift-w": "overlay.close" }` so `Esc` steps back through submenus before closing).
 
 ## Checks
 
