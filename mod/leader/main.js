@@ -551,12 +551,12 @@ export default class Leader extends View {
       this.cycleCategory(e.modifiers.shift ? -1 : 1, cx);
       return;
     }
-    if ((e.key === "enter" && e.modifiers.shift) || (e.key === "e" && e.modifiers.platform)) {
+    if (e.key === "enter" && e.modifiers.shift) {
       cx.stop_propagation();
       this.pickCurrentSkill("edit", cx);
       return;
     }
-    if (e.key === "o" && e.modifiers.platform) {
+    if (e.key === "o" && e.modifiers.control) {
       cx.stop_propagation();
       this.pickCurrentSkill("files", cx);
       return;
@@ -1142,7 +1142,7 @@ export default class Leader extends View {
             ["↵", "stage"],
             ["⌘ ↵", "send"],
             ["⇧ ↵", "edit"],
-            ["⌘ o", "files"],
+            ["⌃ o", "files"],
             ...(this.pickerMode === "skills" ? [["tab", "category"]] : []),
             ["esc", "back"],
           ]
