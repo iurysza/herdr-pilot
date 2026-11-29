@@ -293,7 +293,7 @@ export function layoutStrip(widths, activeIndex, viewportW, gap = 6) {
 }
 
 // Home chord menu definition.
-export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount = 0 } = {}) {
+export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
   const adapter = adapterFor(agentId);
   const sess = adapter.session;
   const hasAgent = agentId !== "shell";
@@ -307,14 +307,6 @@ export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount =
           label: "Skills",
           description: skillCount ? `${skillCount} skills · search & preview` : "search & insert a skill",
           kind: "picker",
-          pickerMode: "skills",
-        },
-        {
-          key: "t",
-          label: "Writing style",
-          description: writingStyleCount ? `${writingStyleCount} styles · writing & voice` : "pick a writing style skill",
-          kind: "picker",
-          pickerMode: "writing",
         },
       ],
     },

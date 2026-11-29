@@ -103,7 +103,6 @@ export default class Leader extends View {
   init(_props, cx) {
     this.menuFocus = cx.focus_handle();
     this.mode = "menu"; // "menu" | "picker"
-    this.pickerMode = "skills"; // "skills" | "writing"
     this.groupStack = []; // [{ label, items }]
     this.menuIndex = 0;
     this.query = "";
@@ -222,11 +221,9 @@ export default class Leader extends View {
       const top = this.groupStack[this.groupStack.length - 1];
       return top.items.map((item) => ({ isSection: false, ...item }));
     }
-    const writingStyleCount = this.skills.filter((s) => s.categoryId === "writing-style").length;
     return flattenSections(
       buildHomeSections(this.target.agent, {
         skillCount: this.skills.length,
-        writingStyleCount,
       }),
     );
   }
@@ -256,10 +253,10 @@ export default class Leader extends View {
     cx.notify();
   }
 
-  enterPicker(mode, cx) {
+  enterPicker(cx) {
     this.mode = "picker";
-    this.pickerMode = mode;
-    this.categoryId = mode === "writing" ? "writing-style" : "all";
+    this.categoryId = "all";
+    this.catManualLeft = null;
     this.query = "";
     this.skillIndex = 0;
     this.skillScrollTop = 0;
@@ -388,7 +385,7 @@ export default class Leader extends View {
   activateMenuItem(item, cx) {
     if (!item || item.isSection || item.disabled) return;
     if (item.kind === "picker") {
-      this.enterPicker(item.pickerMode || "skills", cx);
+      this.enterPicker(cx);
       return;
     }
     if (item.kind === "group") {
@@ -458,8 +455,7 @@ export default class Leader extends View {
   }
 
   filteredSkills() {
-    const cat = this.pickerMode === "writing" ? "writing-style" : this.categoryId;
-    return filterSkills(this.skills, this.query, cat);
+    return filterSkills(this.skills, this.query, this.categoryId);
   }
 
   ensureSkillVisible(index, count) {
@@ -479,7 +475,6 @@ export default class Leader extends View {
   }
 
   cycleCategory(delta, cx) {
-    if (this.pickerMode === "writing") return;
     const cats = categoriesForSkills(this.skills);
     if (cats.length <= 1) return;
     const idx = Math.max(0, cats.findIndex((c) => c.id === this.categoryId));
@@ -592,7 +587,7 @@ export default class Leader extends View {
     const agentMeta = AGENTS[this.target.agent] ?? AGENTS.shell;
     const parts = ["Leader"];
     if (this.mode === "picker") {
-      parts.push(this.pickerMode === "writing" ? "Writing style" : "Skills");
+      parts.push("Skills");
     } else {
       for (const g of this.groupStack) parts.push(g.label);
     }
@@ -738,7 +733,6 @@ export default class Leader extends View {
   }
 
   renderCategoryBar(t) {
-    if (this.pickerMode === "writing") return null;
     const cats = categoriesForSkills(this.skills);
     if (cats.length <= 2) return null;
 
@@ -1163,7 +1157,7 @@ export default class Leader extends View {
             ["⌘ ↵", "send"],
             ["⇧ ↵", "edit"],
             ["⌃ o", "open"],
-            ...(this.pickerMode === "skills" ? [["tab", "category"]] : []),
+            ["tab", "category"],
             ["esc", "back"],
           ]
         : [
