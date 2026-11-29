@@ -1,4 +1,4 @@
-// Pure logic for herdr-leader (zero `herdr` or `gpui-kit` imports so Node checks run directly).
+// Pure logic for Pilot (zero `herdr` or `gpui-kit` imports so Node checks run directly).
 // Harness detection, per-harness command/skill adapters, skill frontmatter & categories,
 // fuzzy search, home chord menu, last-response extraction, and Plannotator result parsing.
 
@@ -303,7 +303,7 @@ export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
       title: "Find",
       items: [
         {
-          key: "f",
+          key: "k",
           label: "Skills",
           description: skillCount ? `${skillCount} skills · search & preview` : "search & insert a skill",
           kind: "picker",

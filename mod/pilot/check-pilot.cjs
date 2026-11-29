@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Unit checks for herdr-leader (model.js + session-extract.mjs).
+// Unit checks for Pilot (model.js + session-extract.mjs + session-index.mjs).
 const assert = require("node:assert/strict");
 const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
@@ -17,7 +17,7 @@ async function main() {
     console.log(`  ok  ${name}`);
   };
 
-  console.log("herdr-leader checks:");
+  console.log("pilot checks:");
 
   test("detectAgent identifies all 6 harnesses and shell fallback", () => {
     assert.equal(model.detectAgent({ labels: { "pi.session.file": "/tmp/a.jsonl" } }), "pi");
@@ -192,18 +192,20 @@ async function main() {
     }
   });
 
-  test("buildHomeSections reserves h/j/k/l for Vim nav and has unique sibling keys", () => {
-    const reserved = new Set(["h", "j", "k", "l"]);
+  test("buildHomeSections maps k to Skills, reserves h/j/l, and has unique sibling keys", () => {
+    const reserved = new Set(["h", "j", "l"]);
     const checkItems = (items, path) => {
       const seen = new Set();
       for (const item of items) {
-        assert.ok(!reserved.has(item.key), `${path}: key '${item.key}' collides with Vim hjkl`);
+        assert.ok(!reserved.has(item.key), `${path}: key '${item.key}' collides with Vim h/j/l`);
+        if (path !== "root") assert.notEqual(item.key, "k", `${path}: submenu key 'k' collides with Vim k`);
         assert.ok(!seen.has(item.key), `${path}: duplicate key '${item.key}'`);
         seen.add(item.key);
         if (item.kind === "group") checkItems(item.items, `${path}/${item.label}`);
       }
     };
     const rootItems = model.buildHomeSections("pi").flatMap((s) => s.items);
+    assert.equal(rootItems.find((i) => i.label === "Skills")?.key, "k");
     checkItems(rootItems, "root");
   });
 

@@ -1,4 +1,4 @@
-// Herdr Leader: fast harness-agnostic chord palette, categorized skill picker, and Plannotator launcher.
+// Pilot: fast harness-agnostic chord palette, categorized skill picker, session search, and Plannotator launcher.
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
@@ -36,7 +36,7 @@ import {
   splitHighlightSegments,
 } from "./model.js";
 
-const MOD = "mods/leader";
+const MOD = "mods/pilot";
 const SKILL_ROW_H = 44;
 const SESSION_ROW_H = 46;
 const SKILL_LIST_H = 340;
@@ -104,14 +104,14 @@ function shortCategory(label) {
 }
 
 function skillCache() {
-  return (globalThis.__herdrLeaderSkillCache ??= new Map());
+  return (globalThis.__pilotSkillCache ??= new Map());
 }
 
 function sessionCache() {
-  return (globalThis.__herdrLeaderSessionCache ??= new Map());
+  return (globalThis.__pilotSessionCache ??= new Map());
 }
 
-export default class Leader extends View {
+export default class Pilot extends View {
   init(_props, cx) {
     this.menuFocus = cx.focus_handle();
     this.mode = "menu"; // "menu" | "picker" | "sessions"
@@ -138,6 +138,7 @@ export default class Leader extends View {
     this.sessionScrollTop = 0;
     this.acting = false;
     this.lastBackAt = 0;
+    this.lastTabAt = 0;
 
     // Capture the focused terminal target once when the popup opens.
     const f = focused();
@@ -193,13 +194,15 @@ export default class Leader extends View {
         for (;;) {
           const cmd = await nextCommand();
           if (cmd === "back") this.goBack(cx);
+          else if (cmd === "tab-next") this.stepTab(1, cx);
+          else if (cmd === "tab-prev") this.stepTab(-1, cx);
         }
       });
     }
   }
 
   scriptsDir() {
-    return `${appHome()}/mods/leader`;
+    return `${appHome()}/mods/pilot`;
   }
 
   hydrateTargetAndSkills(cx) {
@@ -456,6 +459,21 @@ export default class Leader extends View {
     this.close();
   }
 
+  stepTab(delta, cx) {
+    const now = Date.now();
+    if (now - this.lastTabAt < 50) return;
+    this.lastTabAt = now;
+    if (this.mode === "picker") {
+      this.cycleCategory(delta, cx);
+      this.input.focus();
+      return;
+    }
+    if (this.mode === "sessions") {
+      this.toggleSessionScope(cx, delta);
+      this.sessionInput.focus();
+    }
+  }
+
   // Stage text into the focused terminal's prompt without pressing Enter.
   stageText(text, cx) {
     if (!text) return;
@@ -547,7 +565,7 @@ export default class Leader extends View {
           this.openInFiles(data.path);
         }
       } catch (err) {
-        notify({ title: "Herdr Leader", body: String(err), level: "error" });
+        notify({ title: "Pilot", body: String(err), level: "error" });
         this.close();
       }
     });
@@ -684,6 +702,16 @@ export default class Leader extends View {
   handleMenuKey(e, cx) {
     const rows = this.currentMenuRows();
     const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
+    // Direct single-letter chord takes precedence when claimed by a row (e.g. `k` for Skills on Home).
+    if (plain && e.key_char && /^[a-zA-Z]$/.test(e.key_char)) {
+      const ch = e.key_char.toLowerCase();
+      const hit = rows.find((r) => !r.isSection && !r.disabled && r.key === ch);
+      if (hit) {
+        cx.stop_propagation();
+        this.activateMenuItem(hit, cx);
+        return;
+      }
+    }
     if (e.key === "escape" || e.key === "backspace" || e.key === "left" || (plain && e.key === "h") || (e.key === "h" && e.modifiers.control)) {
       cx.stop_propagation();
       this.goBack(cx);
@@ -703,16 +731,6 @@ export default class Leader extends View {
       cx.stop_propagation();
       const idx = this.clampMenuIndex(rows);
       if (idx >= 0) this.activateMenuItem(rows[idx], cx);
-      return;
-    }
-    // Single-letter chord jump (no modifiers; h/j/k/l reserved for Vim navigation above).
-    if (!e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && e.key_char && /^[a-zA-Z]$/.test(e.key_char)) {
-      const ch = e.key_char.toLowerCase();
-      const hit = rows.find((r) => !r.isSection && !r.disabled && r.key === ch);
-      if (hit) {
-        cx.stop_propagation();
-        this.activateMenuItem(hit, cx);
-      }
     }
   }
 
@@ -739,7 +757,7 @@ export default class Leader extends View {
     }
     if (e.key === "tab") {
       cx.stop_propagation();
-      this.cycleCategory(e.modifiers.shift ? -1 : 1, cx);
+      this.stepTab(e.modifiers.shift ? -1 : 1, cx);
       return;
     }
     if (e.key === "enter" && e.modifiers.shift) {
@@ -846,7 +864,7 @@ export default class Leader extends View {
     }
     if (e.key === "tab") {
       cx.stop_propagation();
-      this.toggleSessionScope(cx, e.modifiers.shift ? -1 : 1);
+      this.stepTab(e.modifiers.shift ? -1 : 1, cx);
       return;
     }
     if (e.key === "enter" && e.modifiers.shift) {
@@ -857,7 +875,7 @@ export default class Leader extends View {
 
   renderHeader(t) {
     const agentMeta = AGENTS[this.target.agent] ?? AGENTS.shell;
-    const parts = ["Leader"];
+    const parts = ["Pilot"];
     if (this.mode === "picker") {
       parts.push("Skills");
     } else if (this.mode === "sessions") {
@@ -885,7 +903,7 @@ export default class Leader extends View {
           .when(isNested, (el) =>
             el.child(
               div()
-                .id("leader-back")
+                .id("pilot-back")
                 .px(5)
                 .py(2)
                 .rounded(4)
@@ -1850,7 +1868,7 @@ export default class Leader extends View {
     const isMenu = this.mode === "menu";
 
     return v_flex()
-      .id("leader-root")
+      .id("pilot-root")
       .size_full()
       .min_h(0)
       .rounded(16)

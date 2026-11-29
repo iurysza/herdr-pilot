@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Standalone incremental SQLite FTS5 session index for herdr-leader.
+// Standalone incremental SQLite FTS5 session index for Pilot.
 // Zero external dependencies (uses Node's built-in `node:sqlite`), works across
 // Pi, Antigravity CLI, Claude Code, Codex, OpenCode, and Cursor without requiring
 // any harness-specific extension or background daemon.
@@ -34,11 +34,11 @@ import {
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SEARCH_TEXT = 48 * 1024;
 const CODEX_BOILERPLATE = /^\s*(?:# AGENTS\.md instructions|<recommended_plugins>|<environment_context>|<INSTRUCTIONS>|<permissions instructions>|<collaboration_mode>|<turn_aborted>)/;
-const LOCK_FILE = join(tmpdir(), "herdr-leader-index.lock");
+const LOCK_FILE = join(tmpdir(), "pilot-index.lock");
 
 export function defaultDbPath(home = homedir()) {
   const base = process.env.XDG_CACHE_HOME || join(home, ".cache");
-  return join(base, "herdr-leader", "sessions.sqlite");
+  return join(base, "pilot", "sessions.sqlite");
 }
 
 function cleanLine(text, max = 96) {

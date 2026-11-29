@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fast Node helper for herdr-leader:
+// Fast Node helper for Pilot:
 //   - `skills --agent <id> --cwd <dir>`: scan skill directories & parse YAML frontmatter (~20ms)
 //   - `last --terminal <t>`: resolve focused agent session (Pi/Agy/Claude/Codex/Cursor/OpenCode)
 //     and extract the latest assistant response text.

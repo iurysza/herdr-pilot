@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Detached bridge for herdr-leader so closing the Herdr overlay never kills a live Plannotator session.
+// Detached bridge for Pilot so closing the Herdr overlay never kills a live Plannotator session.
 // Launches Plannotator (`review`, `annotate-last`, `inbox`, `archive`), waits for user decision,
 // and pipes returned annotations/feedback directly into the target terminal via `hc send`.
 
@@ -10,7 +10,7 @@ import { basename, dirname, join } from "node:path";
 import { AGENTS, isTerminalEditor, parseEditorCommand, parsePlannotatorOutput } from "./model.js";
 import { readLastAssistantFromSession, resolveTerminalSession } from "./session-extract.mjs";
 
-const LOG = "/tmp/herdr-leader.log";
+const LOG = "/tmp/pilot.log";
 
 function log(msg) {
   try {
@@ -46,7 +46,7 @@ function sendToTerminal(terminal, message) {
   const r = spawnSync("hc", ["send", terminal, message], { encoding: "utf8" });
   if (r.status !== 0) {
     log(`hc send ${terminal} failed (${r.status}): ${(r.stderr || "").trim()}`);
-    notifyMac("Herdr Leader", `Could not deliver feedback to ${terminal}`);
+    notifyMac("Pilot", `Could not deliver feedback to ${terminal}`);
     return false;
   }
   log(`hc send ${terminal} ok (${message.length} chars)`);
@@ -191,7 +191,7 @@ function runEditFile(args) {
   if (!filePath || !existsSync(filePath)) {
     const msg = `File not found: ${filePath || "(empty)"}`;
     log(`edit-file: ${msg}`);
-    notifyMac("Herdr Leader", msg);
+    notifyMac("Pilot", msg);
     process.exit(1);
   }
   const launch = resolveEditorLaunch();
