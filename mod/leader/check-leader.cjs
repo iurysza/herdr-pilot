@@ -213,6 +213,18 @@ async function main() {
     assert.deepEqual(model.parseEditorCommand(""), []);
   });
 
+  test("isTerminalEditor distinguishes terminal editors from GUI editors like VS Code", () => {
+    assert.equal(model.isTerminalEditor(["/opt/homebrew/bin/nvim"]), true);
+    assert.equal(model.isTerminalEditor(["vim", "-u", "NONE"]), true);
+    assert.equal(model.isTerminalEditor(["hx"]), true);
+    assert.equal(model.isTerminalEditor(["emacs", "-nw"]), true);
+    assert.equal(model.isTerminalEditor(["code"]), false);
+    assert.equal(model.isTerminalEditor(["code", "--wait"]), false);
+    assert.equal(model.isTerminalEditor(["cursor"]), false);
+    assert.equal(model.isTerminalEditor(["zed"]), false);
+    assert.equal(model.isTerminalEditor(["open", "-a", "Visual Studio Code", "--"]), false);
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

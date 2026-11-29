@@ -1088,7 +1088,7 @@ export default class Leader extends View {
                     cx.stop_propagation();
                     this.openInFiles(skill.path);
                   })
-                  .child("Files"),
+                  .child("Open"),
               ),
           ),
       );
@@ -1142,7 +1142,7 @@ export default class Leader extends View {
             ["↵", "stage"],
             ["⌘ ↵", "send"],
             ["⇧ ↵", "edit"],
-            ["⌃ o", "files"],
+            ["⌃ o", "open"],
             ...(this.pickerMode === "skills" ? [["tab", "category"]] : []),
             ["esc", "back"],
           ]

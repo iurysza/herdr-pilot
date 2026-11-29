@@ -20,7 +20,7 @@ Use Vim keys (`h`/`j`/`k`/`l`) or arrows to navigate menus (`h` back/close, `l` 
 
 | Key | Action |
 | --- | --- |
-| `f` | **Skills** — split-pane fuzzy picker with auto-centering category bar, live `SKILL.md` preview, `Enter` stages, `Cmd+Enter` sends, `Shift+Enter` opens in `$EDITOR` as a Herdr floating overlay, `Ctrl+O` opens in Herdr Files |
+| `f` | **Skills** — split-pane fuzzy picker with auto-centering category bar, live `SKILL.md` preview, `Enter` stages, `Cmd+Enter` sends, `Shift+Enter` opens in `$EDITOR` (Herdr floating overlay for terminal editors, direct launch for VS Code / Cursor / Zed), `Ctrl+O` opens in Herdr Files |
 | `t` | **Writing style** — skill picker pre-filtered to `writing-style` |
 | `r` | **Plannotator Review** — opens browser diff review for the focused workspace and sends returned feedback straight back to the agent |
 | `a` | **Plannotator Annotate last** — extracts the latest assistant message from any of the 6 harnesses, opens `plannotator annotate-last --stdin`, and sends annotations back to the agent |

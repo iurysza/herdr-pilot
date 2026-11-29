@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { AGENTS, parseEditorCommand, parsePlannotatorOutput } from "./model.js";
+import { AGENTS, isTerminalEditor, parseEditorCommand, parsePlannotatorOutput } from "./model.js";
 import { readLastAssistantFromSession, resolveTerminalSession } from "./session-extract.mjs";
 
 const LOG = "/tmp/herdr-leader.log";
@@ -152,17 +152,38 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function resolveEditorArgv() {
+const GUI_FALLBACK_APPS = [
+  "Visual Studio Code",
+  "Cursor",
+  "Zed",
+  "VSCodium",
+  "Visual Studio Code - Insiders",
+  "Sublime Text",
+];
+
+function resolveEditorLaunch() {
   let raw = (process.env.EDITOR || process.env.VISUAL || "").trim();
   if (!raw) {
     const probe = spawnSync("zsh", ["-lc", 'printf %s "${EDITOR:-${VISUAL:-}}"'], { encoding: "utf8", timeout: 2000 });
     if (probe.status === 0 && probe.stdout.trim()) raw = probe.stdout.trim();
   }
   const parsed = parseEditorCommand(raw);
-  if (parsed.length > 0) return parsed;
+  if (parsed.length > 0) {
+    return { kind: isTerminalEditor(parsed) ? "terminal" : "gui", argv: parsed };
+  }
+  if (process.platform === "darwin") {
+    for (const app of GUI_FALLBACK_APPS) {
+      if (spawnSync("open", ["-Ra", app], { stdio: "ignore" }).status === 0) {
+        return { kind: "gui", argv: ["open", "-a", app, "--"] };
+      }
+    }
+  }
   const whichNvim = spawnSync("sh", ["-c", "command -v nvim"], { encoding: "utf8" });
-  if (whichNvim.status === 0 && whichNvim.stdout.trim()) return [whichNvim.stdout.trim()];
-  return ["vi"];
+  if (whichNvim.status === 0 && whichNvim.stdout.trim()) {
+    return { kind: "terminal", argv: [whichNvim.stdout.trim()] };
+  }
+  if (process.platform === "darwin") return { kind: "gui", argv: ["open", "--"] };
+  return { kind: "terminal", argv: ["vi"] };
 }
 
 function runEditFile(args) {
@@ -173,7 +194,26 @@ function runEditFile(args) {
     notifyMac("Herdr Leader", msg);
     process.exit(1);
   }
-  const editorArgv = resolveEditorArgv();
+  const launch = resolveEditorLaunch();
+  const editorArgv = launch.argv;
+
+  // GUI editors (VS Code, Cursor, Zed, macOS `open`) launch directly without a blank terminal peek overlay.
+  if (launch.kind === "gui") {
+    const res = spawnSync(editorArgv[0], [...editorArgv.slice(1), filePath], {
+      cwd: dirname(filePath),
+      encoding: "utf8",
+      env: process.env,
+    });
+    if (res.error || res.status !== 0) {
+      const msg = (res.error?.message || res.stderr || `${editorArgv[0]} exited with code ${res.status}`).trim();
+      log(`edit-file gui failed: ${msg}`);
+      notifyMac("Open Skill in Editor", msg);
+      process.exit(1);
+    }
+    log(`edit-file gui ok: ${editorArgv.join(" ")} ${filePath}`);
+    return;
+  }
+
   const slug = String(args.name || basename(dirname(filePath)) || "skill")
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")

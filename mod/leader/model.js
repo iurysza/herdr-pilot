@@ -550,3 +550,20 @@ export function parseEditorCommand(spec) {
   return tokens;
 }
 
+const TERMINAL_EDITORS = new Set([
+  "nvim", "vim", "vi", "nano", "hx", "helix", "micro", "kak", "joe", "pico", "mg", "ne", "ed", "ex",
+]);
+
+// True when an editor command should run inside a Herdr floating terminal overlay (`terminal.peek`).
+// GUI editors (`code`, `cursor`, `zed`, `subl`, `open`, ...) return immediately and belong outside a terminal peek.
+export function isTerminalEditor(argv) {
+  if (!Array.isArray(argv) || !argv.length) return false;
+  const bin = baseName(argv[0]).toLowerCase();
+  if (TERMINAL_EDITORS.has(bin)) return true;
+  if (bin === "emacs" || bin === "emacsclient") {
+    return argv.some((a) => a === "-nw" || a === "-t" || a === "--tty");
+  }
+  return false;
+}
+
+
