@@ -127,6 +127,7 @@ export default class Leader extends View {
     this.sessions = [];
     this.loadingSessions = false;
     this.searchingSessions = false;
+    this.indexingSessions = false;
     this.sessionError = null;
     this.sessionQuery = "";
     this.sessionScope = "folder"; // "folder" | "harness" | "all"
@@ -335,14 +336,17 @@ export default class Leader extends View {
 
   fetchRecentSessions(cx, allowAutoFallback = false) {
     const fetchAgent = this.sessionScope === "all" ? "all" : this.target.agent;
-    const key = `${fetchAgent}:${this.target.cwd}`;
+    const fetchCwd = this.sessionScope === "folder" ? this.target.cwd : "";
+    const key = `${fetchAgent}:${fetchCwd}`;
     const hit = sessionCache().get(key);
     if (hit && Date.now() - hit.at < SESSION_CACHE_TTL_MS) {
       this.sessions = hit.sessions;
       this.loadingSessions = false;
       this.sessionError = null;
-      if (allowAutoFallback && this.sessionScope === "folder" && !this.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
+      if (allowAutoFallback && this.sessionScope === "folder" && this.sessions.length === 0) {
         this.sessionScope = this.target.agent !== "shell" ? "harness" : "all";
+        this.fetchRecentSessions(cx, false);
+        return;
       }
       cx.notify();
       return;
@@ -354,24 +358,28 @@ export default class Leader extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const script = `${this.scriptsDir()}/session-extract.mjs`;
-        const args = [script, "sessions", "--agent", fetchAgent, "--limit", "50"];
-        if (this.target.cwd) args.push("--cwd", this.target.cwd);
+        const script = `${this.scriptsDir()}/session-index.mjs`;
+        const args = [script, "list", "--agent", fetchAgent, "--limit", "50"];
+        if (fetchCwd) args.push("--cwd", fetchCwd);
         const r = await exec("node", args, { timeout: 8000 });
         if (r.code === 0 && r.stdout.trim()) {
           const data = JSON.parse(r.stdout);
           if (data.ok && Array.isArray(data.sessions)) {
             this.sessions = data.sessions;
+            this.indexingSessions = Boolean(data.indexing);
             this.sessionError = null;
             sessionCache().set(key, { at: Date.now(), sessions: data.sessions });
-            if (allowAutoFallback && this.sessionScope === "folder" && !data.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
+            if (allowAutoFallback && this.sessionScope === "folder" && data.sessions.length === 0) {
               this.sessionScope = this.target.agent !== "shell" ? "harness" : "all";
+              this.loadingSessions = false;
+              this.fetchRecentSessions(cx, false);
+              return;
             }
           } else {
             this.sessionError = data.error || "Could not load sessions";
           }
         } else {
-          this.sessionError = (r.stderr || "Session scan failed").trim();
+          this.sessionError = (r.stderr || "Session index failed").trim();
         }
       } catch (err) {
         this.sessionError = String(err);
@@ -398,9 +406,9 @@ export default class Leader extends View {
     const agent = scope === "all" ? "all" : this.target.agent;
     const cwd = scope === "folder" ? this.target.cwd : "";
 
-    this.sessionSearchTimer = cx.timer.after(140, async (cx) => {
+    this.sessionSearchTimer = cx.timer.after(120, async (cx) => {
       try {
-        const script = `${this.scriptsDir()}/session-extract.mjs`;
+        const script = `${this.scriptsDir()}/session-index.mjs`;
         const args = [script, "search", "--query", q, "--agent", agent, "--limit", "40"];
         if (cwd) args.push("--cwd", cwd);
         const r = await exec("node", args, { timeout: 8000 });
@@ -409,6 +417,7 @@ export default class Leader extends View {
           const data = JSON.parse(r.stdout);
           if (data.ok && Array.isArray(data.sessions)) {
             this.sessionSearchResults = data.sessions;
+            this.indexingSessions = Boolean(data.indexing);
             this.sessionError = null;
           }
         }
@@ -1740,8 +1749,8 @@ export default class Leader extends View {
     const badge = this.searchingSessions
       ? "searching…"
       : isFts
-        ? `${list.length} match${list.length === 1 ? "" : "es"}`
-        : `${list.length}`;
+        ? `${list.length} match${list.length === 1 ? "" : "es"}${this.indexingSessions ? " · indexing…" : ""}`
+        : `${list.length}${this.indexingSessions ? " · indexing…" : ""}`;
 
     return v_flex()
       .flex_1()

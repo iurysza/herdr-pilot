@@ -8,6 +8,7 @@ const { join } = require("node:path");
 async function main() {
   const model = await import("./model.js");
   const extract = await import("./session-extract.mjs");
+  const index = await import("./session-index.mjs");
 
   let passed = 0;
   const test = (name, fn) => {
@@ -256,6 +257,61 @@ async function main() {
     const segs = model.splitHighlightSegments(snip);
     assert.ok(segs.some((s) => s.hit && s.text === "plannotator"));
     assert.ok(segs.some((s) => !s.hit));
+  });
+
+  test("session-index incrementally indexes, skips unchanged, re-indexes edits, and runs FTS5 search", () => {
+    const root = mkdtempSync(join(tmpdir(), "herdr-leader-idx-"));
+    try {
+      const fakeHome = join(root, "home");
+      const dbPath = join(root, "sessions.sqlite");
+      const piDir = join(fakeHome, ".pi", "agent", "sessions", "--Users-me-repo--");
+      const clDir = join(fakeHome, ".claude", "projects", "-Users-me-repo");
+      mkdirSync(piDir, { recursive: true });
+      mkdirSync(clDir, { recursive: true });
+
+      const piFile = join(piDir, "2026-11-29T10-00-00-000Z_pi-1.jsonl");
+      writeFileSync(piFile, [
+        JSON.stringify({ type: "session", id: "pi-1", cwd: "/Users/me/repo" }),
+        JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "Fix the espresso grinder alignment" }] } }),
+        JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "Aligned burr carrier cleanly." }] } }),
+      ].join("\n"));
+
+      const clFile = join(clDir, "cl-1.jsonl");
+      writeFileSync(clFile, [
+        JSON.stringify({ type: "user", cwd: "/Users/me/other", message: { content: "Debug plannotator overlay focus" } }),
+        JSON.stringify({ type: "assistant", cwd: "/Users/me/other", message: { content: [{ type: "text", text: "Routed Esc through leader.back" }] } }),
+      ].join("\n"));
+
+      const db = index.openIndexDb(dbPath);
+      try {
+        const s1 = index.syncIndex(db, { home: fakeHome });
+        assert.equal(s1.indexed, 2);
+        assert.equal(s1.skipped, 0);
+
+        // Second sync skips both untouched files
+        const s2 = index.syncIndex(db, { home: fakeHome });
+        assert.equal(s2.indexed, 0);
+        assert.equal(s2.skipped, 2);
+
+        // Full-text search matches across both harnesses with highlighted snippets
+        const hits = index.querySearchSessions(db, "espresso", { agent: "all" });
+        assert.equal(hits.length, 1);
+        assert.equal(hits[0].agent, "pi");
+        assert.match(hits[0].snippet, /«espresso»/i);
+
+        const clHits = index.querySearchSessions(db, "leader.back", { agent: "claude" });
+        assert.equal(clHits.length, 1);
+        assert.equal(clHits[0].id, "cl-1");
+
+        // Folder scoping restricts results
+        assert.equal(index.queryRecentSessions(db, { cwd: "/Users/me/repo" }).length, 1);
+        assert.equal(index.queryRecentSessions(db, { agent: "all" }).length, 2);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   console.log(`All ${passed} checks passed.`);
