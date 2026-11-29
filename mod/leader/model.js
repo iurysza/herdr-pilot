@@ -364,11 +364,11 @@ export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
         {
           key: "s",
           label: "Session",
-          description: hasAgent ? `${AGENTS[agentId].label} commands` : "agent session commands",
+          description: hasAgent ? `${AGENTS[agentId].label} commands` : "resume & session commands",
           kind: "group",
           items: [
+            { key: "s", label: "Resume session", description: hasAgent ? `pick ${AGENTS[agentId].label} session` : "pick recent agent session", kind: "sessions" },
             { key: "n", label: "New session", description: sess.new ?? "not mapped", disabled: !sess.new, kind: "action", action: { type: "send", text: sess.new } },
-            { key: "s", label: "Resume session", description: sess.resume ?? "not mapped", disabled: !sess.resume, kind: "action", action: { type: "send", text: sess.resume } },
             { key: "c", label: "Compact", description: sess.compact ?? "not mapped", disabled: !sess.compact, kind: "action", action: { type: "send", text: sess.compact } },
             { key: "q", label: "Exit agent", description: sess.quit ?? "not mapped", disabled: !sess.quit, kind: "action", action: { type: "send", text: sess.quit } },
           ],
@@ -539,5 +539,58 @@ export function isTerminalEditor(argv) {
   }
   return false;
 }
+
+// Build the CLI argv that resumes a saved session for each supported harness.
+export function resumeArgv(session) {
+  if (!session?.agent || !session?.id) return null;
+  switch (session.agent) {
+    case "agy": return ["agy", "--resume", session.id];
+    case "claude": return ["claude", "--resume", session.id];
+    case "codex": return ["codex", "resume", session.id];
+    case "pi": return ["pi", "--session", session.file || session.id];
+    case "opencode": return ["opencode", "-s", session.id];
+    case "cursor": return ["agent", "--resume", session.id];
+    default: return null;
+  }
+}
+
+export function normalizeCwd(p) {
+  if (!p) return "";
+  let s = String(p).replace(/\/+$/, "");
+  if (s.startsWith("/private/tmp")) s = s.slice(8);
+  return s;
+}
+
+export function sameCwd(a, b) {
+  const na = normalizeCwd(a), nb = normalizeCwd(b);
+  return Boolean(na && nb && na === nb);
+}
+
+export function filterSessions(sessions, query = "", scope = "folder", cwd = "") {
+  const scoped = scope === "folder" && cwd
+    ? sessions.filter((s) => sameCwd(s.cwd, cwd))
+    : sessions;
+  const q = query.trim().toLowerCase();
+  if (!q) return scoped;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return scoped.filter((s) => {
+    const hay = `${s.title ?? ""} ${s.preview ?? ""} ${baseName(s.cwd)} ${s.id ?? ""} ${AGENTS[s.agent]?.label ?? ""}`.toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
+  });
+}
+
+export function formatRelativeAge(tsMs, now = Date.now()) {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((now - tsMs) / 1000));
+  if (diffSec < 60) return "now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 14) return `${days}d`;
+  return `${Math.floor(days / 7)}w`;
+}
+
 
 

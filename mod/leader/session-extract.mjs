@@ -372,6 +372,356 @@ export function readLastAssistantFromSession(session) {
   return text;
 }
 
+function sqliteJson(db, sql) {
+  if (!existsSync(db)) return [];
+  const r = runCmd("sqlite3", ["-json", "-cmd", ".timeout 1000", `file:${db}?mode=ro`, sql]);
+  if (r.code !== 0 || !r.stdout.trim()) return [];
+  try {
+    const parsed = JSON.parse(r.stdout);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function readHead(filePath, maxBytes = 24_576) {
+  const fd = openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function cleanLine(text, max = 96) {
+  if (typeof text !== "string") return "";
+  const stripped = text.replace(/<\/?[A-Za-z][^>\n]*>/g, " ");
+  for (const raw of stripped.split(/\r?\n/)) {
+    const s = raw.replace(/\s+/g, " ").trim();
+    if (s) return s.length > max ? s.slice(0, max - 1).trimEnd() + "…" : s;
+  }
+  return "";
+}
+
+function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const iso = raw.trim().replace(/^(\d{4}-\d\d-\d\d)\s+/, "$1T");
+    const t = Date.parse(iso);
+    if (Number.isFinite(t)) return t;
+  }
+  return 0;
+}
+
+function fileUriToPath(uri) {
+  if (typeof uri !== "string") return "";
+  if (!uri.startsWith("file://")) return uri;
+  try { return decodeURI(uri.slice(7)); } catch { return uri.slice(7); }
+}
+
+function listAgySessions(home, limit) {
+  const db = join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
+  const rows = sqliteJson(
+    db,
+    `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris
+     FROM conversation_summaries
+     WHERE parent_conversation_id = ''
+     ORDER BY last_modified_time DESC
+     LIMIT ${Number(limit) || 60};`,
+  );
+  return rows.map((r) => {
+    let cwd = "";
+    try {
+      const uris = JSON.parse(r.workspace_uris || "[]");
+      if (Array.isArray(uris) && uris[0]) cwd = fileUriToPath(uris[0]);
+    } catch { /* ignore */ }
+    const title = cleanLine(r.title) || cleanLine(r.preview) || r.conversation_id.slice(0, 8);
+    return {
+      id: r.conversation_id,
+      agent: "agy",
+      title,
+      preview: cleanLine(r.preview, 280),
+      cwd,
+      updatedAt: parseTimestampMs(r.last_modified_time),
+      meta: r.step_count ? `${r.step_count} steps` : "",
+    };
+  });
+}
+
+function listCodexSessions(home, limit) {
+  const db = join(home, ".codex", "state_5.sqlite");
+  const rows = sqliteJson(
+    db,
+    `SELECT id, title, first_user_message, preview, cwd, git_branch, model,
+            COALESCE(updated_at_ms, updated_at * 1000) AS updated_ms
+     FROM threads
+     WHERE archived = 0
+     ORDER BY updated_ms DESC
+     LIMIT ${Number(limit) || 60};`,
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    agent: "codex",
+    title: cleanLine(r.title) || cleanLine(r.first_user_message) || r.id.slice(0, 8),
+    preview: cleanLine(r.preview || r.first_user_message, 280),
+    cwd: r.cwd || "",
+    updatedAt: parseTimestampMs(r.updated_ms),
+    meta: [r.git_branch, r.model].filter(Boolean).join(" · "),
+  }));
+}
+
+function listOpencodeSessions(home, limit) {
+  const db = join(home, ".local", "share", "opencode", "opencode.db");
+  const rows = sqliteJson(
+    db,
+    `SELECT id, title, slug, directory, model, time_updated
+     FROM session_v2
+     WHERE parent_id IS NULL OR parent_id = ''
+     ORDER BY time_updated DESC
+     LIMIT ${Number(limit) || 60};`,
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    agent: "opencode",
+    title: cleanLine(r.title) || r.slug || r.id.slice(0, 8),
+    preview: "",
+    cwd: r.directory || "",
+    updatedAt: parseTimestampMs(r.time_updated),
+    meta: r.model || "",
+  }));
+}
+
+function extractTextBlock(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((b) => (typeof b === "string" ? b : b?.type === "text" ? b.text || "" : "")).join(" ");
+}
+
+function listPiSessions(home, cwd, limit) {
+  const base = join(home, ".pi", "agent", "sessions");
+  if (!existsSync(base)) return [];
+  const dirs = [];
+  if (cwd) {
+    const exact = piSessionDir(cwd, home);
+    if (existsSync(exact)) dirs.push(exact);
+  }
+  try {
+    for (const d of readdirSync(base)) {
+      const full = join(base, d);
+      if (!dirs.includes(full)) dirs.push(full);
+    }
+  } catch { /* ignore */ }
+
+  const files = [];
+  for (const dir of dirs) {
+    let entries;
+    try { entries = readdirSync(dir); } catch { continue; }
+    for (const f of entries) {
+      if (!f.endsWith(".jsonl")) continue;
+      const full = join(dir, f);
+      try {
+        const st = statSync(full);
+        files.push({ file: full, mtime: st.mtimeMs });
+      } catch { /* ignore */ }
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+
+  const out = [];
+  for (const { file, mtime } of files.slice(0, limit)) {
+    let head = "", tail = "";
+    try { head = readHead(file, 65_536); } catch { continue; }
+    try { tail = readTail(file, 8_192); } catch { /* ignore */ }
+    let id = "", sessCwd = "", customName = "", firstUser = "", modelName = "";
+    for (const line of head.split("\n")) {
+      if (!line.startsWith("{")) continue;
+      let o;
+      try { o = JSON.parse(line); } catch { continue; }
+      if (o.type === "session") { id = o.id || id; sessCwd = o.cwd || sessCwd; }
+      else if (o.type === "session_info" && o.name) customName = o.name;
+      else if (o.type === "model_change" && o.modelId) modelName = o.modelId;
+      else if (!firstUser && o.type === "message" && o.message?.role === "user") {
+        firstUser = extractTextBlock(o.message.content);
+      }
+    }
+    for (const line of tail.split("\n")) {
+      if (!line.includes('"session_info"')) continue;
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "session_info" && o.name) customName = o.name;
+      } catch { /* ignore */ }
+    }
+    const title = cleanLine(customName) || cleanLine(firstUser) || id.slice(0, 8) || file.split("/").pop();
+    out.push({
+      id: id || file,
+      agent: "pi",
+      title,
+      preview: cleanLine(firstUser, 280),
+      cwd: sessCwd,
+      updatedAt: mtime,
+      file,
+      meta: modelName,
+    });
+  }
+  return out;
+}
+
+function listClaudeSessions(home, cwd, limit) {
+  const base = join(home, ".claude", "projects");
+  if (!existsSync(base)) return [];
+  const dirs = [];
+  if (cwd) {
+    const exact = claudeProjectDir(cwd, home);
+    if (existsSync(exact)) dirs.push(exact);
+  }
+  try {
+    for (const d of readdirSync(base)) {
+      const full = join(base, d);
+      if (!dirs.includes(full)) dirs.push(full);
+    }
+  } catch { /* ignore */ }
+
+  const files = [];
+  for (const dir of dirs) {
+    let entries;
+    try { entries = readdirSync(dir); } catch { continue; }
+    for (const f of entries) {
+      if (!f.endsWith(".jsonl") || f.startsWith("agent-")) continue;
+      const full = join(dir, f);
+      try {
+        const st = statSync(full);
+        files.push({ file: full, id: f.slice(0, -6), mtime: st.mtimeMs });
+      } catch { /* ignore */ }
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+
+  const out = [];
+  for (const { file, id, mtime } of files.slice(0, limit)) {
+    let head = "";
+    try { head = readHead(file, 32_768); } catch { continue; }
+    let sessCwd = "", summary = "", firstUser = "", branch = "";
+    for (const line of head.split("\n")) {
+      if (!line.startsWith("{")) continue;
+      let o;
+      try { o = JSON.parse(line); } catch { continue; }
+      if (!sessCwd && typeof o.cwd === "string") sessCwd = o.cwd;
+      if (!branch && typeof o.gitBranch === "string") branch = o.gitBranch;
+      if (o.type === "summary" && typeof o.summary === "string") summary = o.summary;
+      if (!firstUser && o.type === "user" && !o.isSidechain && !o.isMeta && o.message) {
+        if (Array.isArray(o.message.content) && o.message.content.some((x) => x?.type === "tool_result")) continue;
+        const txt = extractTextBlock(o.message.content);
+        if (cleanLine(txt)) firstUser = txt;
+      }
+    }
+    const title = cleanLine(summary) || cleanLine(firstUser) || id.slice(0, 8);
+    out.push({
+      id,
+      agent: "claude",
+      title,
+      preview: cleanLine(firstUser, 280),
+      cwd: sessCwd,
+      updatedAt: mtime,
+      file,
+      meta: branch,
+    });
+  }
+  return out;
+}
+
+function listCursorSessions(home, cwd, limit) {
+  const base = join(home, ".cursor", "projects");
+  if (!existsSync(base)) return [];
+  const projDirs = [];
+  if (cwd) {
+    const exact = cursorProjectDir(cwd, home);
+    if (existsSync(exact)) projDirs.push(exact);
+  }
+  try {
+    for (const d of readdirSync(base)) {
+      const full = join(base, d);
+      if (!projDirs.includes(full)) projDirs.push(full);
+    }
+  } catch { /* ignore */ }
+
+  const files = [];
+  for (const pdir of projDirs) {
+    const tdir = join(pdir, "agent-transcripts");
+    if (!existsSync(tdir)) continue;
+    let entries;
+    try { entries = readdirSync(tdir); } catch { continue; }
+    for (const e of entries) {
+      const direct = join(tdir, e);
+      const nested = join(tdir, e, `${e}.jsonl`);
+      const target = e.endsWith(".jsonl") ? direct : existsSync(nested) ? nested : null;
+      if (!target) continue;
+      const id = e.replace(/\.jsonl$/, "").replace(/^agent-/, "");
+      try {
+        const st = statSync(target);
+        files.push({ file: target, id, mtime: st.mtimeMs });
+      } catch { /* ignore */ }
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+
+  const out = [];
+  for (const { file, id, mtime } of files.slice(0, limit)) {
+    let head = "";
+    try { head = readHead(file, 24_576); } catch { continue; }
+    let firstUser = "";
+    for (const line of head.split("\n")) {
+      if (!line.startsWith("{")) continue;
+      let o;
+      try { o = JSON.parse(line); } catch { continue; }
+      if (o.role === "user" && o.message) {
+        const raw = extractTextBlock(o.message.content);
+        if (raw.trimStart().startsWith('[{"role":"system"')) continue;
+        const m = /<user_query>\s*([\s\S]*?)\s*<\/user_query>/.exec(raw);
+        firstUser = m ? m[1] : raw;
+        if (cleanLine(firstUser)) break;
+      }
+    }
+    out.push({
+      id,
+      agent: "cursor",
+      title: cleanLine(firstUser) || id.slice(0, 8),
+      preview: cleanLine(firstUser, 280),
+      cwd: "",
+      updatedAt: mtime,
+      file,
+      meta: "",
+    });
+  }
+  return out;
+}
+
+export function listSessions(agentId, cwd = "", limit = 50, home = homedir()) {
+  const perLimit = Math.max(10, Number(limit) || 50);
+  const all = [];
+  const want = (id) => agentId === "shell" || agentId === "all" || agentId === id;
+  if (want("agy")) all.push(...listAgySessions(home, perLimit));
+  if (want("pi")) all.push(...listPiSessions(home, cwd, perLimit));
+  if (want("claude")) all.push(...listClaudeSessions(home, cwd, perLimit));
+  if (want("codex")) all.push(...listCodexSessions(home, perLimit));
+  if (want("opencode")) all.push(...listOpencodeSessions(home, perLimit));
+  if (want("cursor")) all.push(...listCursorSessions(home, cwd, perLimit));
+
+  const seen = new Set();
+  return all
+    .filter((s) => {
+      const k = `${s.agent}:${s.id}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, perLimit);
+}
+
 // ---- CLI entrypoint ----
 function parseArgs(argv) {
   const out = { _: [] };
@@ -405,6 +755,9 @@ if (isMain) {
     if (cmd === "skills") {
       const skills = scanSkills(args.agent || "shell", args.cwd || "");
       process.stdout.write(JSON.stringify({ ok: true, skills }));
+    } else if (cmd === "sessions") {
+      const sessions = listSessions(args.agent || "shell", args.cwd || "", Number(args.limit) || 50);
+      process.stdout.write(JSON.stringify({ ok: true, sessions }));
     } else if (cmd === "last") {
       const session = args.file
         ? { agent: args.agent || "pi", cwd: args.cwd || "", file: args.file, how: "direct file" }

@@ -26,7 +26,7 @@ Use Vim keys (`h`/`j`/`k`/`l`) or arrows to navigate menus (`h` back/close, `l` 
 | `p` | **Plannotator…** — diff modes (`u` uncommitted, `c` last commit, `b` branch, `m` merge-base), `i` Inbox, `a` Archive |
 | `y` | **Copy last response** — copies latest assistant reply to clipboard |
 | `w` | **Save last response** — writes latest assistant reply to `ai-artifacts/chat/` and opens it in Files |
-| `s` | **Session…** — harness-mapped New (`n`), Resume (`s`), Compact (`c`), Exit (`q`) |
+| `s` | **Session…** — **Resume session** (`s` — searchable GPUI picker across Antigravity, Pi, Claude Code, Codex, OpenCode, Cursor; `Enter` opens a new tab, `Shift+Enter` splits right, `Tab` toggles folder/all workspaces), New (`n`), Compact (`c`), Exit (`q`) |
 
 ## Install
 

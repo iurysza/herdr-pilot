@@ -225,6 +225,25 @@ async function main() {
     assert.equal(model.isTerminalEditor(["open", "-a", "Visual Studio Code", "--"]), false);
   });
 
+  test("resumeArgv builds the right CLI invocation for all 6 harnesses", () => {
+    assert.deepEqual(model.resumeArgv({ agent: "agy", id: "abc" }), ["agy", "--resume", "abc"]);
+    assert.deepEqual(model.resumeArgv({ agent: "claude", id: "abc" }), ["claude", "--resume", "abc"]);
+    assert.deepEqual(model.resumeArgv({ agent: "codex", id: "abc" }), ["codex", "resume", "abc"]);
+    assert.deepEqual(model.resumeArgv({ agent: "pi", id: "abc", file: "/tmp/s.jsonl" }), ["pi", "--session", "/tmp/s.jsonl"]);
+    assert.deepEqual(model.resumeArgv({ agent: "opencode", id: "abc" }), ["opencode", "-s", "abc"]);
+    assert.deepEqual(model.resumeArgv({ agent: "cursor", id: "abc" }), ["agent", "--resume", "abc"]);
+  });
+
+  test("filterSessions scopes by folder vs all and matches multi-token queries", () => {
+    const sessions = [
+      { id: "1", agent: "agy", title: "PyLeader UI Component", preview: "GPUI mod", cwd: "/Users/me/agents2" },
+      { id: "2", agent: "pi", title: "Fix inbox filter", preview: "sidebar", cwd: "/Users/me/herdr-t3" },
+    ];
+    assert.deepEqual(model.filterSessions(sessions, "", "folder", "/Users/me/agents2").map((s) => s.id), ["1"]);
+    assert.deepEqual(model.filterSessions(sessions, "", "all", "/Users/me/agents2").map((s) => s.id), ["1", "2"]);
+    assert.deepEqual(model.filterSessions(sessions, "inbox sidebar", "all", "").map((s) => s.id), ["2"]);
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

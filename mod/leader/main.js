@@ -26,15 +26,21 @@ import {
   buildHomeSections,
   categoriesForSkills,
   detectAgent,
+  filterSessions,
   filterSkills,
   flattenSections,
+  formatRelativeAge,
   layoutStrip,
+  resumeArgv,
+  sameCwd,
 } from "./model.js";
 
 const MOD = "mods/leader";
 const SKILL_ROW_H = 44;
+const SESSION_ROW_H = 46;
 const SKILL_LIST_H = 340;
 const CACHE_TTL_MS = 15000;
+const SESSION_CACHE_TTL_MS = 8000;
 
 const HARNESS_ICONS = {
   agy: { icon: "icons/antigravity.svg", tint: false },
@@ -100,10 +106,14 @@ function skillCache() {
   return (globalThis.__herdrLeaderSkillCache ??= new Map());
 }
 
+function sessionCache() {
+  return (globalThis.__herdrLeaderSessionCache ??= new Map());
+}
+
 export default class Leader extends View {
   init(_props, cx) {
     this.menuFocus = cx.focus_handle();
-    this.mode = "menu"; // "menu" | "picker"
+    this.mode = "menu"; // "menu" | "picker" | "sessions"
     this.groupStack = []; // [{ label, items }]
     this.menuIndex = 0;
     this.query = "";
@@ -113,6 +123,13 @@ export default class Leader extends View {
     this.catManualLeft = null;
     this.skillIndex = 0;
     this.skillScrollTop = 0;
+    this.sessions = [];
+    this.loadingSessions = false;
+    this.sessionError = null;
+    this.sessionQuery = "";
+    this.sessionScope = "folder"; // "folder" | "all"
+    this.sessionIndex = 0;
+    this.sessionScrollTop = 0;
     this.acting = false;
     this.lastBackAt = 0;
 
@@ -148,6 +165,17 @@ export default class Leader extends View {
     });
     this.input.on("submit", (_e, cx) => {
       this.pickCurrentSkill("stage", cx);
+    });
+
+    this.sessionInput = InputState.new({ placeholder: "Search sessions…" });
+    this.sessionInput.on("change", (_e, cx) => {
+      this.sessionQuery = this.sessionInput.value();
+      this.sessionIndex = 0;
+      this.sessionScrollTop = 0;
+      cx.notify();
+    });
+    this.sessionInput.on("submit", (_e, cx) => {
+      this.resumeCurrentSession("tab", cx);
     });
 
     this.menuFocus.focus();
@@ -273,6 +301,62 @@ export default class Leader extends View {
     cx.notify();
   }
 
+  enterSessions(cx) {
+    this.mode = "sessions";
+    this.sessionQuery = "";
+    this.sessionIndex = 0;
+    this.sessionScrollTop = 0;
+    this.sessionScope = this.target.cwd ? "folder" : "all";
+    this.sessionInput.set_value("");
+    this.sessionInput.focus();
+
+    const key = `${this.target.agent}:${this.target.cwd}`;
+    const hit = sessionCache().get(key);
+    if (hit && Date.now() - hit.at < SESSION_CACHE_TTL_MS) {
+      this.sessions = hit.sessions;
+      this.loadingSessions = false;
+      this.sessionError = null;
+      if (this.sessionScope === "folder" && !this.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
+        this.sessionScope = "all";
+      }
+      cx.notify();
+      return;
+    }
+
+    this.loadingSessions = true;
+    this.sessionError = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const script = `${this.scriptsDir()}/session-extract.mjs`;
+        const args = [script, "sessions", "--agent", this.target.agent, "--limit", "50"];
+        if (this.target.cwd) args.push("--cwd", this.target.cwd);
+        const r = await exec("node", args, { timeout: 8000 });
+        if (r.code === 0 && r.stdout.trim()) {
+          const data = JSON.parse(r.stdout);
+          if (data.ok && Array.isArray(data.sessions)) {
+            this.sessions = data.sessions;
+            this.sessionError = null;
+            sessionCache().set(key, { at: Date.now(), sessions: data.sessions });
+            if (this.sessionScope === "folder" && !data.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
+              this.sessionScope = "all";
+            }
+          } else {
+            this.sessionError = data.error || "Could not load sessions";
+          }
+        } else {
+          this.sessionError = (r.stderr || "Session scan failed").trim();
+        }
+      } catch (err) {
+        this.sessionError = String(err);
+      } finally {
+        this.loadingSessions = false;
+        cx.notify();
+      }
+    });
+  }
+
   leavePicker(cx) {
     this.mode = "menu";
     this.menuFocus.focus();
@@ -283,7 +367,7 @@ export default class Leader extends View {
     const now = Date.now();
     if (now - this.lastBackAt < 50) return;
     this.lastBackAt = now;
-    if (this.mode === "picker") {
+    if (this.mode === "picker" || this.mode === "sessions") {
       this.leavePicker(cx);
       return;
     }
@@ -398,6 +482,10 @@ export default class Leader extends View {
     if (!item || item.isSection || item.disabled) return;
     if (item.kind === "picker") {
       this.enterPicker(cx);
+      return;
+    }
+    if (item.kind === "sessions") {
+      this.enterSessions(cx);
       return;
     }
     if (item.kind === "group") {
@@ -595,11 +683,93 @@ export default class Leader extends View {
     }
   }
 
+  filteredSessions() {
+    return filterSessions(this.sessions, this.sessionQuery, this.sessionScope, this.target.cwd);
+  }
+
+  ensureSessionVisible(index, count) {
+    const maxTop = Math.max(0, count * SESSION_ROW_H - SKILL_LIST_H);
+    let top = Math.max(0, Math.min(this.sessionScrollTop, maxTop));
+    if (index * SESSION_ROW_H < top) top = index * SESSION_ROW_H;
+    else if ((index + 1) * SESSION_ROW_H > top + SKILL_LIST_H) top = (index + 1) * SESSION_ROW_H - SKILL_LIST_H;
+    this.sessionScrollTop = Math.max(0, Math.min(top, maxTop));
+  }
+
+  moveSession(delta, cx) {
+    const list = this.filteredSessions();
+    if (!list.length) return;
+    this.sessionIndex = (this.sessionIndex + delta + list.length) % list.length;
+    this.ensureSessionVisible(this.sessionIndex, list.length);
+    cx.notify();
+  }
+
+  toggleSessionScope(cx) {
+    if (!this.target.cwd) return;
+    this.sessionScope = this.sessionScope === "folder" ? "all" : "folder";
+    this.sessionIndex = 0;
+    this.sessionScrollTop = 0;
+    cx.notify();
+  }
+
+  resumeCurrentSession(place, _cx) {
+    const list = this.filteredSessions();
+    const session = list[this.sessionIndex];
+    if (!session || this.acting) return;
+    const argv = resumeArgv(session);
+    if (!argv) {
+      notify({ title: "Resume session", body: `Cannot resume ${session.agent} session`, level: "warning" });
+      return;
+    }
+    this.acting = true;
+    const folder = session.cwd || this.target.cwd || undefined;
+    const name = (session.title || "").slice(0, 36) || undefined;
+    this.close();
+    if (place === "split") {
+      run("terminal.open", { argv, ...(folder ? { folder } : {}), place: "right" });
+    } else {
+      run("tab.new", { argv, ...(folder ? { folder } : {}), ...(name ? { name } : {}) });
+    }
+  }
+
+  handleSessionKey(e, cx) {
+    if (e.key === "escape") {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.modifiers.control && e.key === "h" && !this.sessionQuery) {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.key === "down" || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+      cx.stop_propagation();
+      this.moveSession(1, cx);
+      return;
+    }
+    if (e.key === "up" || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+      cx.stop_propagation();
+      this.moveSession(-1, cx);
+      return;
+    }
+    if (e.key === "tab") {
+      cx.stop_propagation();
+      this.toggleSessionScope(cx);
+      return;
+    }
+    if (e.key === "enter" && e.modifiers.shift) {
+      cx.stop_propagation();
+      this.resumeCurrentSession("split", cx);
+    }
+  }
+
   renderHeader(t) {
     const agentMeta = AGENTS[this.target.agent] ?? AGENTS.shell;
     const parts = ["Leader"];
     if (this.mode === "picker") {
       parts.push("Skills");
+    } else if (this.mode === "sessions") {
+      parts.push("Resume");
     } else {
       for (const g of this.groupStack) parts.push(g.label);
     }
@@ -699,7 +869,7 @@ export default class Leader extends View {
               .child(row.title.toUpperCase());
           }
           const active = idx === lit;
-          const hasSub = row.kind === "group" || row.kind === "picker";
+          const hasSub = row.kind === "group" || row.kind === "picker" || row.kind === "sessions";
           return h_flex()
             .id(`menu-row-${this.groupStack.length}-${row.key}-${idx}`)
             .h(31)
@@ -1161,6 +1331,336 @@ export default class Leader extends View {
       );
   }
 
+  renderSessionScopeBar(t) {
+    const folderCount = this.target.cwd
+      ? this.sessions.filter((s) => sameCwd(s.cwd, this.target.cwd)).length
+      : 0;
+    const tabs = [
+      ...(this.target.cwd ? [{ id: "folder", label: baseName(this.target.cwd) || "This folder", count: folderCount }] : []),
+      { id: "all", label: "All workspaces", count: this.sessions.length },
+    ];
+
+    return h_flex()
+      .h(34)
+      .px(14)
+      .gap(6)
+      .flex_none()
+      .items_center()
+      .border_b(1)
+      .border_color(alpha(t.foreground, "0d"))
+      .children(
+        tabs.map((tab) => {
+          const active = tab.id === this.sessionScope;
+          return h_flex()
+            .id(`sess-scope-${tab.id}`)
+            .h(22)
+            .px(8)
+            .gap(4)
+            .flex_none()
+            .items_center()
+            .rounded(999)
+            .cursor_pointer()
+            .text_size(11)
+            .font_medium()
+            .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+            .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .on_click((_e, cx) => {
+              this.sessionScope = tab.id;
+              this.sessionIndex = 0;
+              this.sessionScrollTop = 0;
+              cx.notify();
+            })
+            .child(tab.label)
+            .child(div().text_size(10).text_color(active ? alpha(t.solid_foreground, "b8") : t.dim).child(String(tab.count)));
+        }),
+      );
+  }
+
+  renderSessionList(t, list) {
+    if (this.loadingSessions && !list.length) {
+      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("Loading sessions…");
+    }
+    if (this.sessionError && !list.length) {
+      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).text_size(12).text_color(t.blocked).child(this.sessionError);
+    }
+    if (!list.length) {
+      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("No sessions found");
+    }
+
+    const total = list.length;
+    const maxTop = Math.max(0, total * SESSION_ROW_H - SKILL_LIST_H);
+    const top = Math.max(0, Math.min(this.sessionScrollTop, maxTop));
+    this.sessionScrollTop = top;
+    const first = Math.floor(top / SESSION_ROW_H);
+    const end = Math.min(total, Math.ceil((top + SKILL_LIST_H) / SESSION_ROW_H));
+    const now = Date.now();
+    const rows = [];
+
+    for (let i = first; i < end; i++) {
+      const s = list[i];
+      const active = i === this.sessionIndex;
+      const age = formatRelativeAge(s.updatedAt, now);
+      const sub = [baseName(s.cwd), s.meta].filter(Boolean).join(" · ");
+
+      rows.push(
+        v_flex()
+          .id(`sess-row-${s.agent}-${s.id}`)
+          .absolute()
+          .left(6)
+          .right(6)
+          .top(i * SESSION_ROW_H - top)
+          .h(SESSION_ROW_H - 2)
+          .px(8)
+          .py(4)
+          .rounded(6)
+          .justify_center()
+          .cursor_pointer()
+          .when(active, (el) => el.bg(t.selected))
+          .on_hover((over, cx) => {
+            if (over && this.sessionIndex !== i) {
+              this.sessionIndex = i;
+              cx.notify();
+            }
+          })
+          .on_click((_e, cx) => {
+            this.sessionIndex = i;
+            this.resumeCurrentSession("tab", cx);
+          })
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .min_w(0)
+              .child(renderHarnessMark(null, s.agent, 13, active ? t.foreground : t.muted))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(12.5)
+                  .font_medium()
+                  .text_color(active ? t.foreground : alpha(t.foreground, "e0"))
+                  .child(s.title),
+              )
+              .when(Boolean(age), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(age))),
+          )
+          .child(
+            div()
+              .pl(19)
+              .min_w(0)
+              .truncate()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(sub || s.id.slice(0, 12)),
+          ),
+      );
+    }
+
+    return div()
+      .id("session-list")
+      .w(316)
+      .h(SKILL_LIST_H)
+      .flex_none()
+      .relative()
+      .overflow_hidden()
+      .on_scroll_wheel((e, cx) => {
+        cx.stop_propagation();
+        const zoom = Number(settings()?.zoom) || 1;
+        const next = Math.max(0, Math.min(this.sessionScrollTop - e.delta.y / zoom, maxTop));
+        if (next !== this.sessionScrollTop) {
+          this.sessionScrollTop = next;
+          cx.notify();
+        }
+      })
+      .children(rows);
+  }
+
+  renderSessionDetail(t, session) {
+    if (!session) {
+      return v_flex()
+        .flex_1()
+        .min_w(0)
+        .p(16)
+        .items_center()
+        .justify_center()
+        .text_size(12)
+        .text_color(t.dim)
+        .child("Select a session to resume");
+    }
+
+    const argv = resumeArgv(session) ?? [];
+    const cmdPreview = argv
+      .map((a) => (a.length > 36 && a.includes("/") ? `…/${baseName(a)}` : a))
+      .join(" ");
+    const shortCwd = (session.cwd || "").replace(/^\/Users\/[^/]+/, "~");
+    const age = formatRelativeAge(session.updatedAt);
+
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .h(SKILL_LIST_H)
+      .p(14)
+      .gap(10)
+      .overflow_hidden()
+      .child(
+        h_flex()
+          .gap(8)
+          .items_start()
+          .child(
+            h_flex()
+              .size(22)
+              .mt(1)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(5)
+              .bg(alpha(t.foreground, "0a"))
+              .child(renderHarnessMark(null, session.agent, 14, t.muted)),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(14)
+              .line_height("19px")
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(session.title),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .text_size(11)
+          .text_color(t.dim)
+          .when(Boolean(shortCwd), (el) => el.child(div().min_w(0).truncate().child(shortCwd)))
+          .when(Boolean(age), (el) => el.child(div().flex_none().child(`· ${age}`)))
+          .when(Boolean(session.meta), (el) => el.child(div().flex_none().truncate().child(`· ${session.meta}`))),
+      )
+      .child(
+        h_flex()
+          .px(9)
+          .py(6)
+          .gap(8)
+          .items_center()
+          .rounded(6)
+          .bg(alpha(t.foreground, "08"))
+          .border_1()
+          .border_color(alpha(t.foreground, "10"))
+          .child(div().text_size(10.5).text_color(t.dim).child("RUNS"))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.accent).child(cmdPreview))),
+      )
+      .when(Boolean(session.preview), (el) =>
+        el.child(
+          v_flex()
+            .flex_1()
+            .min_h(0)
+            .p(9)
+            .rounded(6)
+            .bg(alpha(t.foreground, "05"))
+            .overflow_hidden()
+            .child(div().text_size(12).line_height("17px").text_color(alpha(t.foreground, "cc")).child(session.preview)),
+        ),
+      )
+      .when(!session.preview, (el) => el.child(div().flex_1()))
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .pt(2)
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(session.id)))
+          .child(
+            h_flex()
+              .gap(6)
+              .flex_none()
+              .items_center()
+              .child(
+                div()
+                  .id("resume-tab-btn")
+                  .px(8)
+                  .py(3)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.solid)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.resumeCurrentSession("tab", cx);
+                  })
+                  .child("Open tab"),
+              )
+              .child(
+                div()
+                  .id("resume-split-btn")
+                  .px(8)
+                  .py(3)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.input)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .hover((s) => s.opacity(0.85))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.resumeCurrentSession("split", cx);
+                  })
+                  .child("Split"),
+              ),
+          ),
+      );
+  }
+
+  renderSessionsBody(t) {
+    const list = this.filteredSessions();
+    if (this.sessionIndex >= list.length) this.sessionIndex = Math.max(0, list.length - 1);
+    const activeSession = list[this.sessionIndex] ?? null;
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .on_key_down((e, cx) => this.handleSessionKey(e, cx))
+      .child(
+        h_flex()
+          .h(40)
+          .px(14)
+          .gap(8)
+          .flex_none()
+          .items_center()
+          .border_b(1)
+          .border_color(alpha(t.foreground, "10"))
+          .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
+          .child(Input.new(this.sessionInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(
+            div()
+              .flex_none()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(`${list.length} / ${this.sessions.length}`),
+          ),
+      )
+      .child(this.renderSessionScopeBar(t))
+      .child(
+        h_flex()
+          .flex_1()
+          .min_h(0)
+          .py(4)
+          .child(this.renderSessionList(t, list))
+          .child(div().w(1).h_full().flex_none().bg(alpha(t.foreground, "10")))
+          .child(this.renderSessionDetail(t, activeSession)),
+      );
+  }
+
   renderFooter(t) {
     const hints =
       this.mode === "picker"
@@ -1172,10 +1672,17 @@ export default class Leader extends View {
             ["tab", "category"],
             ["esc", "back"],
           ]
-        : [
-            ["↵", "select"],
-            ["esc", this.groupStack.length ? "back" : "close"],
-          ];
+        : this.mode === "sessions"
+          ? [
+              ["↵", "open tab"],
+              ["⇧ ↵", "split"],
+              ["tab", "scope"],
+              ["esc", "back"],
+            ]
+          : [
+              ["↵", "select"],
+              ["esc", this.groupStack.length ? "back" : "close"],
+            ];
 
     return h_flex()
       .h(38)
@@ -1229,7 +1736,13 @@ export default class Leader extends View {
       .line_height("18px")
       .when(isMenu, (el) => el.track_focus(this.menuFocus).on_key_down((e, cx) => this.handleMenuKey(e, cx)))
       .child(this.renderHeader(t))
-      .child(isMenu ? this.renderMenuBody(t) : this.renderPickerBody(t))
+      .child(
+        isMenu
+          ? this.renderMenuBody(t)
+          : this.mode === "sessions"
+            ? this.renderSessionsBody(t)
+            : this.renderPickerBody(t),
+      )
       .child(this.renderFooter(t));
   }
 }
