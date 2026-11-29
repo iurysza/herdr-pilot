@@ -1,4 +1,4 @@
-# Pilot
+# herdr-pilot (Pilot)
 
 Native GPUI chord palette, categorized skill picker, standalone cross-harness session search, and Plannotator launcher for [Herdr App](https://herdr.dev) that works over any coding agent harness.
 
@@ -32,7 +32,7 @@ Press a chord letter directly (or navigate with `Ctrl+H/J/K/L`, arrow keys, and 
 ## Install
 
 ```sh
-ln -s ~/dev/personal/tools/pilot/mod/pilot ~/.config/herdr-app/mods/pilot
+ln -s ~/dev/personal/tools/herdr-pilot/mod/pilot ~/.config/herdr-app/mods/pilot
 ```
 
 Add `"cmd-shift-k": "mod.open:pilot"` to `~/.config/herdr-app/keys.json` under `"global"` (and `"layout:herdr-t3"` if used), plus:
