@@ -21,6 +21,7 @@ Use Vim keys (`h`/`j`/`k`/`l`) or arrows to navigate menus (`h` back/close, `l` 
 | Key | Action |
 | --- | --- |
 | `f` | **Skills** — split-pane fuzzy picker with auto-centering category bar (including Writing & voice), live `SKILL.md` preview, `Enter` inserts, `Cmd+Enter` sends, `Shift+Enter` opens in `$EDITOR` (Herdr floating overlay for terminal editors, direct launch for VS Code / Cursor / Zed), `Ctrl+O` opens in Herdr Files |
+| `c` | **Chats** — federated full-text search across all 6 harnesses (Pi `sessions_fts`, Antigravity `conversations_fts`, Codex, OpenCode, Claude Code, Cursor) with highlighted match snippets and one-key `Enter` resume |
 | `r` | **Plannotator Review** — opens browser diff review for the focused workspace and sends returned feedback straight back to the agent |
 | `a` | **Plannotator Annotate last** — extracts the latest assistant message from any of the 6 harnesses, opens `plannotator annotate-last --stdin`, and sends annotations back to the agent |
 | `p` | **Plannotator…** — diff modes (`u` uncommitted, `c` last commit, `b` branch, `m` merge-base), `i` Inbox, `a` Archive |

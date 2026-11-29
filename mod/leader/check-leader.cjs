@@ -244,6 +244,20 @@ async function main() {
     assert.deepEqual(model.filterSessions(sessions, "inbox sidebar", "all", "").map((s) => s.id), ["2"]);
   });
 
+  test("buildFtsQuery escapes special characters into safe prefix tokens", () => {
+    assert.equal(model.buildFtsQuery("leader key"), '"leader"* "key"*');
+    assert.equal(model.buildFtsQuery('foo-bar "quoted" (a:b)'), '"foo-bar"* "quoted"* "ab"*');
+    assert.equal(model.buildFtsQuery("   "), "");
+  });
+
+  test("extractSnippet and splitHighlightSegments isolate matched text cleanly", () => {
+    const snip = model.extractSnippet("Earlier we discussed plannotator integration in Herdr", "plannotator", 12);
+    assert.match(snip, /«plannotator»/);
+    const segs = model.splitHighlightSegments(snip);
+    assert.ok(segs.some((s) => s.hit && s.text === "plannotator"));
+    assert.ok(segs.some((s) => !s.hit));
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

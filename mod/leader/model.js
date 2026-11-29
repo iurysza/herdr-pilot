@@ -308,6 +308,13 @@ export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
           description: skillCount ? `${skillCount} skills · search & preview` : "search & insert a skill",
           kind: "picker",
         },
+        {
+          key: "c",
+          label: "Chats",
+          description: "full-text search across all harnesses & resume",
+          kind: "sessions",
+          initialScope: "all",
+        },
       ],
     },
     {
@@ -566,17 +573,75 @@ export function sameCwd(a, b) {
   return Boolean(na && nb && na === nb);
 }
 
-export function filterSessions(sessions, query = "", scope = "folder", cwd = "") {
-  const scoped = scope === "folder" && cwd
-    ? sessions.filter((s) => sameCwd(s.cwd, cwd))
-    : sessions;
+export function filterSessions(sessions, query = "", scope = "folder", cwd = "", agentId = "shell") {
+  const scoped = sessions.filter((s) => {
+    if (scope === "folder") {
+      if (cwd && !sameCwd(s.cwd, cwd)) return false;
+      if (agentId && agentId !== "shell" && s.agent !== agentId) return false;
+      return true;
+    }
+    if (scope === "harness") {
+      return !agentId || agentId === "shell" || s.agent === agentId;
+    }
+    return true;
+  });
   const q = query.trim().toLowerCase();
   if (!q) return scoped;
   const tokens = q.split(/\s+/).filter(Boolean);
   return scoped.filter((s) => {
-    const hay = `${s.title ?? ""} ${s.preview ?? ""} ${baseName(s.cwd)} ${s.id ?? ""} ${AGENTS[s.agent]?.label ?? ""}`.toLowerCase();
+    const hay = `${s.title ?? ""} ${s.snippet ?? ""} ${s.preview ?? ""} ${baseName(s.cwd)} ${s.id ?? ""} ${AGENTS[s.agent]?.label ?? ""}`.toLowerCase();
     return tokens.every((tok) => hay.includes(tok));
   });
+}
+
+// Build a safe SQLite FTS5 prefix MATCH expression from arbitrary user input.
+export function buildFtsQuery(raw) {
+  if (typeof raw !== "string") return "";
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'`*():^\\]/g, "").trim())
+    .filter((t) => t.length > 0)
+    .slice(0, 8);
+  if (!tokens.length) return "";
+  return tokens.map((t) => `"${t}"*`).join(" ");
+}
+
+// Extract a centered snippet around the first query token with «» highlight markers.
+export function extractSnippet(text, query, radius = 84) {
+  if (typeof text !== "string" || !text.trim()) return "";
+  const flat = text.replace(/\s+/g, " ").trim();
+  const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return flat.slice(0, radius * 2);
+  const lower = flat.toLowerCase();
+  let hitAt = -1, hitLen = 0;
+  for (const tok of tokens) {
+    const i = lower.indexOf(tok);
+    if (i >= 0 && (hitAt < 0 || i < hitAt)) { hitAt = i; hitLen = tok.length; }
+  }
+  if (hitAt < 0) return flat.slice(0, radius * 2);
+  const start = Math.max(0, hitAt - radius);
+  const end = Math.min(flat.length, hitAt + hitLen + radius);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < flat.length ? "…" : "";
+  const before = flat.slice(start, hitAt);
+  const match = flat.slice(hitAt, hitAt + hitLen);
+  const after = flat.slice(hitAt + hitLen, end);
+  return `${prefix}${before}«${match}»${after}${suffix}`;
+}
+
+export function splitHighlightSegments(text) {
+  if (typeof text !== "string" || !text) return [];
+  const out = [];
+  const re = /«([^»]+)»/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.push({ text: text.slice(last, m.index), hit: false });
+    out.push({ text: m[1], hit: true });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push({ text: text.slice(last), hit: false });
+  return out;
 }
 
 export function formatRelativeAge(tsMs, now = Date.now()) {

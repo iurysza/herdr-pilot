@@ -33,6 +33,7 @@ import {
   layoutStrip,
   resumeArgv,
   sameCwd,
+  splitHighlightSegments,
 } from "./model.js";
 
 const MOD = "mods/leader";
@@ -125,9 +126,13 @@ export default class Leader extends View {
     this.skillScrollTop = 0;
     this.sessions = [];
     this.loadingSessions = false;
+    this.searchingSessions = false;
     this.sessionError = null;
     this.sessionQuery = "";
-    this.sessionScope = "folder"; // "folder" | "all"
+    this.sessionScope = "folder"; // "folder" | "harness" | "all"
+    this.sessionSearchResults = null; // null when showing recents; array when FTS results active
+    this.sessionSearchSeq = 0;
+    this.sessionSearchTimer = null;
     this.sessionIndex = 0;
     this.sessionScrollTop = 0;
     this.acting = false;
@@ -167,11 +172,12 @@ export default class Leader extends View {
       this.pickCurrentSkill("stage", cx);
     });
 
-    this.sessionInput = InputState.new({ placeholder: "Search sessions…" });
+    this.sessionInput = InputState.new({ placeholder: "Search chats & transcripts…" });
     this.sessionInput.on("change", (_e, cx) => {
       this.sessionQuery = this.sessionInput.value();
       this.sessionIndex = 0;
       this.sessionScrollTop = 0;
+      this.scheduleSessionSearch(cx);
       cx.notify();
     });
     this.sessionInput.on("submit", (_e, cx) => {
@@ -301,23 +307,42 @@ export default class Leader extends View {
     cx.notify();
   }
 
-  enterSessions(cx) {
+  sessionScopes() {
+    const scopes = [];
+    if (this.target.cwd) {
+      scopes.push({ id: "folder", label: baseName(this.target.cwd) || "This folder" });
+    }
+    if (this.target.agent !== "shell") {
+      scopes.push({ id: "harness", label: AGENTS[this.target.agent]?.label ?? this.target.agent });
+    }
+    scopes.push({ id: "all", label: "All chats" });
+    return scopes;
+  }
+
+  enterSessions(cx, initialScope = "folder") {
     this.mode = "sessions";
     this.sessionQuery = "";
+    this.sessionSearchResults = null;
+    this.searchingSessions = false;
     this.sessionIndex = 0;
     this.sessionScrollTop = 0;
-    this.sessionScope = this.target.cwd ? "folder" : "all";
+    const available = this.sessionScopes().map((s) => s.id);
+    this.sessionScope = available.includes(initialScope) ? initialScope : available[0];
     this.sessionInput.set_value("");
     this.sessionInput.focus();
+    this.fetchRecentSessions(cx, initialScope === "folder");
+  }
 
-    const key = `${this.target.agent}:${this.target.cwd}`;
+  fetchRecentSessions(cx, allowAutoFallback = false) {
+    const fetchAgent = this.sessionScope === "all" ? "all" : this.target.agent;
+    const key = `${fetchAgent}:${this.target.cwd}`;
     const hit = sessionCache().get(key);
     if (hit && Date.now() - hit.at < SESSION_CACHE_TTL_MS) {
       this.sessions = hit.sessions;
       this.loadingSessions = false;
       this.sessionError = null;
-      if (this.sessionScope === "folder" && !this.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
-        this.sessionScope = "all";
+      if (allowAutoFallback && this.sessionScope === "folder" && !this.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
+        this.sessionScope = this.target.agent !== "shell" ? "harness" : "all";
       }
       cx.notify();
       return;
@@ -330,7 +355,7 @@ export default class Leader extends View {
     cx.spawn(async (cx) => {
       try {
         const script = `${this.scriptsDir()}/session-extract.mjs`;
-        const args = [script, "sessions", "--agent", this.target.agent, "--limit", "50"];
+        const args = [script, "sessions", "--agent", fetchAgent, "--limit", "50"];
         if (this.target.cwd) args.push("--cwd", this.target.cwd);
         const r = await exec("node", args, { timeout: 8000 });
         if (r.code === 0 && r.stdout.trim()) {
@@ -339,8 +364,8 @@ export default class Leader extends View {
             this.sessions = data.sessions;
             this.sessionError = null;
             sessionCache().set(key, { at: Date.now(), sessions: data.sessions });
-            if (this.sessionScope === "folder" && !data.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
-              this.sessionScope = "all";
+            if (allowAutoFallback && this.sessionScope === "folder" && !data.sessions.some((s) => sameCwd(s.cwd, this.target.cwd))) {
+              this.sessionScope = this.target.agent !== "shell" ? "harness" : "all";
             }
           } else {
             this.sessionError = data.error || "Could not load sessions";
@@ -353,6 +378,47 @@ export default class Leader extends View {
       } finally {
         this.loadingSessions = false;
         cx.notify();
+      }
+    });
+  }
+
+  scheduleSessionSearch(cx) {
+    this.sessionSearchTimer?.cancel?.();
+    this.sessionSearchTimer = null;
+    const q = this.sessionQuery.trim();
+    if (q.length < 2) {
+      this.sessionSearchSeq++;
+      this.sessionSearchResults = null;
+      this.searchingSessions = false;
+      return;
+    }
+    this.searchingSessions = true;
+    const seq = ++this.sessionSearchSeq;
+    const scope = this.sessionScope;
+    const agent = scope === "all" ? "all" : this.target.agent;
+    const cwd = scope === "folder" ? this.target.cwd : "";
+
+    this.sessionSearchTimer = cx.timer.after(140, async (cx) => {
+      try {
+        const script = `${this.scriptsDir()}/session-extract.mjs`;
+        const args = [script, "search", "--query", q, "--agent", agent, "--limit", "40"];
+        if (cwd) args.push("--cwd", cwd);
+        const r = await exec("node", args, { timeout: 8000 });
+        if (seq !== this.sessionSearchSeq) return;
+        if (r.code === 0 && r.stdout.trim()) {
+          const data = JSON.parse(r.stdout);
+          if (data.ok && Array.isArray(data.sessions)) {
+            this.sessionSearchResults = data.sessions;
+            this.sessionError = null;
+          }
+        }
+      } catch (err) {
+        if (seq === this.sessionSearchSeq) this.sessionError = String(err);
+      } finally {
+        if (seq === this.sessionSearchSeq) {
+          this.searchingSessions = false;
+          cx.notify();
+        }
       }
     });
   }
@@ -485,7 +551,7 @@ export default class Leader extends View {
       return;
     }
     if (item.kind === "sessions") {
-      this.enterSessions(cx);
+      this.enterSessions(cx, item.initialScope || "folder");
       return;
     }
     if (item.kind === "group") {
@@ -684,7 +750,10 @@ export default class Leader extends View {
   }
 
   filteredSessions() {
-    return filterSessions(this.sessions, this.sessionQuery, this.sessionScope, this.target.cwd);
+    if (this.sessionQuery.trim().length >= 2 && Array.isArray(this.sessionSearchResults)) {
+      return this.sessionSearchResults;
+    }
+    return filterSessions(this.sessions, this.sessionQuery, this.sessionScope, this.target.cwd, this.target.agent);
   }
 
   ensureSessionVisible(index, count) {
@@ -703,12 +772,26 @@ export default class Leader extends View {
     cx.notify();
   }
 
-  toggleSessionScope(cx) {
-    if (!this.target.cwd) return;
-    this.sessionScope = this.sessionScope === "folder" ? "all" : "folder";
+  setSessionScope(nextScope, cx) {
+    if (this.sessionScope === nextScope) return;
+    this.sessionScope = nextScope;
     this.sessionIndex = 0;
     this.sessionScrollTop = 0;
+    this.sessionSearchResults = null;
+    if (this.sessionQuery.trim().length >= 2) {
+      this.scheduleSessionSearch(cx);
+    } else {
+      this.fetchRecentSessions(cx, false);
+    }
     cx.notify();
+  }
+
+  toggleSessionScope(cx, delta = 1) {
+    const scopes = this.sessionScopes();
+    if (scopes.length <= 1) return;
+    const idx = Math.max(0, scopes.findIndex((s) => s.id === this.sessionScope));
+    const next = scopes[(idx + delta + scopes.length) % scopes.length];
+    this.setSessionScope(next.id, cx);
   }
 
   resumeCurrentSession(place, _cx) {
@@ -754,7 +837,7 @@ export default class Leader extends View {
     }
     if (e.key === "tab") {
       cx.stop_propagation();
-      this.toggleSessionScope(cx);
+      this.toggleSessionScope(cx, e.modifiers.shift ? -1 : 1);
       return;
     }
     if (e.key === "enter" && e.modifiers.shift) {
@@ -1332,13 +1415,7 @@ export default class Leader extends View {
   }
 
   renderSessionScopeBar(t) {
-    const folderCount = this.target.cwd
-      ? this.sessions.filter((s) => sameCwd(s.cwd, this.target.cwd)).length
-      : 0;
-    const tabs = [
-      ...(this.target.cwd ? [{ id: "folder", label: baseName(this.target.cwd) || "This folder", count: folderCount }] : []),
-      { id: "all", label: "All workspaces", count: this.sessions.length },
-    ];
+    const scopes = this.sessionScopes();
 
     return h_flex()
       .h(34)
@@ -1349,7 +1426,7 @@ export default class Leader extends View {
       .border_b(1)
       .border_color(alpha(t.foreground, "0d"))
       .children(
-        tabs.map((tab) => {
+        scopes.map((tab) => {
           const active = tab.id === this.sessionScope;
           return h_flex()
             .id(`sess-scope-${tab.id}`)
@@ -1364,27 +1441,29 @@ export default class Leader extends View {
             .font_medium()
             .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
             .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .on_click((_e, cx) => {
-              this.sessionScope = tab.id;
-              this.sessionIndex = 0;
-              this.sessionScrollTop = 0;
-              cx.notify();
-            })
-            .child(tab.label)
-            .child(div().text_size(10).text_color(active ? alpha(t.solid_foreground, "b8") : t.dim).child(String(tab.count)));
+            .on_click((_e, cx) => this.setSessionScope(tab.id, cx))
+            .child(tab.label);
         }),
       );
   }
 
   renderSessionList(t, list) {
-    if (this.loadingSessions && !list.length) {
-      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("Loading sessions…");
+    if ((this.loadingSessions || this.searchingSessions) && !list.length) {
+      return v_flex()
+        .w(316)
+        .h(SKILL_LIST_H)
+        .flex_none()
+        .p(16)
+        .items_center()
+        .justify_center()
+        .text_color(t.dim)
+        .child(this.searchingSessions ? "Searching transcripts…" : "Loading sessions…");
     }
     if (this.sessionError && !list.length) {
       return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).text_size(12).text_color(t.blocked).child(this.sessionError);
     }
     if (!list.length) {
-      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("No sessions found");
+      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("No matching sessions");
     }
 
     const total = list.length;
@@ -1400,7 +1479,8 @@ export default class Leader extends View {
       const s = list[i];
       const active = i === this.sessionIndex;
       const age = formatRelativeAge(s.updatedAt, now);
-      const sub = [baseName(s.cwd), s.meta].filter(Boolean).join(" · ");
+      const snippetPlain = s.snippet ? s.snippet.replace(/[«»]/g, "") : "";
+      const sub = snippetPlain || [baseName(s.cwd), s.meta].filter(Boolean).join(" · ");
 
       rows.push(
         v_flex()
@@ -1450,7 +1530,7 @@ export default class Leader extends View {
               .min_w(0)
               .truncate()
               .text_size(11)
-              .text_color(t.dim)
+              .text_color(snippetPlain ? alpha(t.foreground, "99") : t.dim)
               .child(sub || s.id.slice(0, 12)),
           ),
       );
@@ -1475,6 +1555,28 @@ export default class Leader extends View {
       .children(rows);
   }
 
+  renderHighlightedExcerpt(t, snippet) {
+    const segs = splitHighlightSegments(snippet);
+    return h_flex()
+      .flex_wrap()
+      .items_center()
+      .text_size(12)
+      .line_height("18px")
+      .children(
+        segs.map((seg) =>
+          seg.hit
+            ? div()
+                .px(3)
+                .rounded(3)
+                .bg(alpha(t.accent, "24"))
+                .font_semibold()
+                .text_color(t.accent)
+                .child(seg.text)
+            : div().text_color(alpha(t.foreground, "cc")).child(seg.text),
+        ),
+      );
+  }
+
   renderSessionDetail(t, session) {
     if (!session) {
       return v_flex()
@@ -1494,6 +1596,7 @@ export default class Leader extends View {
       .join(" ");
     const shortCwd = (session.cwd || "").replace(/^\/Users\/[^/]+/, "~");
     const age = formatRelativeAge(session.updatedAt);
+    const hasSnippet = Boolean(session.snippet);
 
     return v_flex()
       .flex_1()
@@ -1551,19 +1654,27 @@ export default class Leader extends View {
           .child(div().text_size(10.5).text_color(t.dim).child("RUNS"))
           .child(mono(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.accent).child(cmdPreview))),
       )
-      .when(Boolean(session.preview), (el) =>
+      .when(hasSnippet || Boolean(session.preview), (el) =>
         el.child(
           v_flex()
             .flex_1()
             .min_h(0)
             .p(9)
+            .gap(5)
             .rounded(6)
             .bg(alpha(t.foreground, "05"))
             .overflow_hidden()
-            .child(div().text_size(12).line_height("17px").text_color(alpha(t.foreground, "cc")).child(session.preview)),
+            .when(hasSnippet, (box) =>
+              box
+                .child(div().text_size(10).font_semibold().text_color(t.dim).child("MATCH"))
+                .child(this.renderHighlightedExcerpt(t, session.snippet)),
+            )
+            .when(!hasSnippet && Boolean(session.preview), (box) =>
+              box.child(div().text_size(12).line_height("17px").text_color(alpha(t.foreground, "cc")).child(session.preview)),
+            ),
         ),
       )
-      .when(!session.preview, (el) => el.child(div().flex_1()))
+      .when(!hasSnippet && !session.preview, (el) => el.child(div().flex_1()))
       .child(
         h_flex()
           .flex_none()
@@ -1625,6 +1736,12 @@ export default class Leader extends View {
     const list = this.filteredSessions();
     if (this.sessionIndex >= list.length) this.sessionIndex = Math.max(0, list.length - 1);
     const activeSession = list[this.sessionIndex] ?? null;
+    const isFts = this.sessionQuery.trim().length >= 2 && Array.isArray(this.sessionSearchResults);
+    const badge = this.searchingSessions
+      ? "searching…"
+      : isFts
+        ? `${list.length} match${list.length === 1 ? "" : "es"}`
+        : `${list.length}`;
 
     return v_flex()
       .flex_1()
@@ -1646,7 +1763,7 @@ export default class Leader extends View {
               .flex_none()
               .text_size(11)
               .text_color(t.dim)
-              .child(`${list.length} / ${this.sessions.length}`),
+              .child(badge),
           ),
       )
       .child(this.renderSessionScopeBar(t))

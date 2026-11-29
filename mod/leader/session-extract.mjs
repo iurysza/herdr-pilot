@@ -12,15 +12,18 @@ import { fileURLToPath } from "node:url";
 import {
   AGENTS,
   adapterFor,
+  buildFtsQuery,
   claudeProjectDir,
   cursorProjectDir,
   detectAgent,
   extractFlag,
   extractLastAssistantText,
+  extractSnippet,
   parseSkillFrontmatter,
   piSessionDir,
   previewOfBody,
   resolveCategory,
+  sameCwd,
 } from "./model.js";
 
 const TAIL_BYTES = 2_000_000;
@@ -66,7 +69,7 @@ function lsofPaths(pid) {
 
 function sqliteQuery(db, sql) {
   if (!existsSync(db)) return { code: 1, stdout: "", stderr: "missing db" };
-  return runCmd("sqlite3", ["-cmd", ".timeout 1000", `file:${db}?mode=ro`, sql]);
+  return runCmd("sqlite3", ["-readonly", "-cmd", ".timeout 1000", db, sql]);
 }
 
 function pickByTime(items, start, maxDeltaMs = 15000) {
@@ -374,7 +377,7 @@ export function readLastAssistantFromSession(session) {
 
 function sqliteJson(db, sql) {
   if (!existsSync(db)) return [];
-  const r = runCmd("sqlite3", ["-json", "-cmd", ".timeout 1000", `file:${db}?mode=ro`, sql]);
+  const r = runCmd("sqlite3", ["-readonly", "-json", "-cmd", ".timeout 1000", db, sql]);
   if (r.code !== 0 || !r.stdout.trim()) return [];
   try {
     const parsed = JSON.parse(r.stdout);
@@ -502,6 +505,30 @@ function extractTextBlock(content) {
 }
 
 function listPiSessions(home, cwd, limit) {
+  // Fast path: Pi's live-maintained SQLite session-store.db (~10ms across 5,000+ sessions).
+  const db = join(home, ".pi", "agent", "session-store.db");
+  if (existsSync(db)) {
+    const rows = sqliteJson(
+      db,
+      `SELECT id, path, cwd, name, last_activity_at, user_message_count, substr(search_text, 1, 320) AS head_text
+       FROM sessions
+       ORDER BY last_activity_at DESC
+       LIMIT ${Number(limit) || 60};`,
+    );
+    if (rows.length > 0) {
+      return rows.map((r) => ({
+        id: r.id || r.path,
+        agent: "pi",
+        title: cleanLine(r.name) || cleanLine(r.head_text) || (r.id || "").slice(0, 8),
+        preview: cleanLine(r.head_text, 280),
+        cwd: r.cwd || "",
+        updatedAt: parseTimestampMs(r.last_activity_at),
+        file: r.path || "",
+        meta: r.user_message_count ? `${r.user_message_count} msgs` : "",
+      }));
+    }
+  }
+
   const base = join(home, ".pi", "agent", "sessions");
   if (!existsSync(base)) return [];
   const dirs = [];
@@ -722,6 +749,304 @@ export function listSessions(agentId, cwd = "", limit = 50, home = homedir()) {
     .slice(0, perLimit);
 }
 
+// ---- Federated full-text session search across all 6 harnesses ----
+function likeEscape(s) {
+  return String(s).replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+function searchPiFts(query, home, cwd, limit) {
+  const db = join(home, ".pi", "agent", "session-store.db");
+  const fts = buildFtsQuery(query);
+  if (!fts || !existsSync(db)) return [];
+  const cwdFilter = cwd ? `AND s.cwd IN (${cwdVariants(cwd).map(sqlQuote).join(", ")})` : "";
+  const rows = sqliteJson(
+    db,
+    `SELECT s.id, s.path, s.cwd, s.name, s.last_activity_at, s.user_message_count,
+            substr(s.search_text, 1, 240) AS head_text,
+            snippet(sessions_fts, 0, '«', '»', '…', 16) AS match_snip,
+            bm25(sessions_fts) AS rank
+     FROM sessions_fts f
+     JOIN sessions s ON s.rowid = f.rowid
+     WHERE sessions_fts MATCH ${sqlQuote(fts)} ${cwdFilter}
+     ORDER BY rank ASC, s.last_activity_at DESC
+     LIMIT ${Number(limit) || 40};`,
+  );
+  return rows.map((r) => ({
+    id: r.id || r.path,
+    agent: "pi",
+    title: cleanLine(r.name) || cleanLine(r.head_text) || (r.id || "").slice(0, 8),
+    preview: cleanLine(r.head_text, 240),
+    snippet: String(r.match_snip || "").replace(/\s+/g, " ").trim(),
+    cwd: r.cwd || "",
+    updatedAt: parseTimestampMs(r.last_activity_at),
+    file: r.path || "",
+    meta: r.user_message_count ? `${r.user_message_count} msgs` : "",
+    rank: Number(r.rank) || 0,
+  }));
+}
+
+function searchAgyFts(query, home, cwd, limit) {
+  const db = join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
+  const fts = buildFtsQuery(query);
+  if (!fts || !existsSync(db)) return [];
+  const rows = sqliteJson(
+    db,
+    `SELECT f.conversation_id, c.title, c.preview, c.step_count, c.last_modified_time, c.workspace_uris,
+            f.user_snip, f.agent_snip, f.rank
+     FROM (
+       SELECT conversation_id,
+              snippet(conversations_fts, 13, '«', '»', '…', 16) AS user_snip,
+              snippet(conversations_fts, 14, '«', '»', '…', 16) AS agent_snip,
+              bm25(conversations_fts) AS rank
+       FROM conversations_fts
+       WHERE conversations_fts MATCH ${sqlQuote(fts)}
+       ORDER BY rank ASC
+       LIMIT 120
+     ) f
+     JOIN conversation_summaries c ON c.conversation_id = f.conversation_id
+     WHERE c.parent_conversation_id = '';`,
+  );
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    if (seen.has(r.conversation_id)) continue;
+    let sessCwd = "";
+    try {
+      const uris = JSON.parse(r.workspace_uris || "[]");
+      if (Array.isArray(uris) && uris[0]) sessCwd = fileUriToPath(uris[0]);
+    } catch { /* ignore */ }
+    if (cwd && !sameCwd(sessCwd, cwd)) continue;
+    seen.add(r.conversation_id);
+    const uSnip = String(r.user_snip || "").replace(/\s+/g, " ").trim();
+    const aSnip = String(r.agent_snip || "").replace(/\s+/g, " ").trim();
+    const snippet = uSnip.includes("«") ? uSnip : aSnip.includes("«") ? aSnip : (uSnip || aSnip);
+    out.push({
+      id: r.conversation_id,
+      agent: "agy",
+      title: cleanLine(r.title) || cleanLine(r.preview) || r.conversation_id.slice(0, 8),
+      preview: cleanLine(r.preview, 240),
+      snippet,
+      cwd: sessCwd,
+      updatedAt: parseTimestampMs(r.last_modified_time),
+      meta: r.step_count ? `${r.step_count} steps` : "",
+      rank: Number(r.rank) || 0,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function searchCodexSql(query, home, cwd, limit) {
+  const db = join(home, ".codex", "state_5.sqlite");
+  const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+  if (!tokens.length || !existsSync(db)) return [];
+  const clauses = tokens.map((tok) => {
+    const pat = sqlQuote(`%${likeEscape(tok)}%`);
+    return `(lower(title) LIKE ${pat} ESCAPE '\\' OR lower(first_user_message) LIKE ${pat} ESCAPE '\\' OR lower(preview) LIKE ${pat} ESCAPE '\\' OR lower(cwd) LIKE ${pat} ESCAPE '\\')`;
+  });
+  if (cwd) clauses.push(`cwd IN (${cwdVariants(cwd).map(sqlQuote).join(", ")})`);
+  const rows = sqliteJson(
+    db,
+    `SELECT id, title, first_user_message, preview, cwd, git_branch, model,
+            COALESCE(updated_at_ms, updated_at * 1000) AS updated_ms
+     FROM threads
+     WHERE archived = 0 AND ${clauses.join(" AND ")}
+     ORDER BY updated_ms DESC
+     LIMIT ${Number(limit) || 40};`,
+  );
+  return rows.map((r) => {
+    const body = r.preview || r.first_user_message || r.title || "";
+    return {
+      id: r.id,
+      agent: "codex",
+      title: cleanLine(r.title) || cleanLine(r.first_user_message) || r.id.slice(0, 8),
+      preview: cleanLine(body, 240),
+      snippet: extractSnippet(body, query),
+      cwd: r.cwd || "",
+      updatedAt: parseTimestampMs(r.updated_ms),
+      meta: [r.git_branch, r.model].filter(Boolean).join(" · "),
+      rank: -1,
+    };
+  });
+}
+
+function searchOpencodeSql(query, home, cwd, limit) {
+  const db = join(home, ".local", "share", "opencode", "opencode.db");
+  const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+  if (!tokens.length || !existsSync(db)) return [];
+  const firstPat = sqlQuote(`%${likeEscape(tokens[0])}%`);
+  const cwdFilter = cwd ? `AND s.directory IN (${cwdVariants(cwd).map(sqlQuote).join(", ")})` : "";
+  const rows = sqliteJson(
+    db,
+    `SELECT s.id, s.title, s.slug, s.directory, s.model, s.time_updated,
+            json_extract(p.data, '$.text') AS part_text
+     FROM session_v2 s
+     LEFT JOIN session_part p ON p.session_id = s.id AND p.type = 'text' AND lower(json_extract(p.data, '$.text')) LIKE ${firstPat} ESCAPE '\\'
+     WHERE (s.parent_id IS NULL OR s.parent_id = '')
+       ${cwdFilter}
+       AND (p.id IS NOT NULL OR lower(coalesce(s.title, '')) LIKE ${firstPat} ESCAPE '\\' OR lower(s.slug) LIKE ${firstPat} ESCAPE '\\')
+     ORDER BY s.time_updated DESC
+     LIMIT 120;`,
+  );
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    if (seen.has(r.id)) continue;
+    const hay = `${r.title || ""} ${r.slug || ""} ${r.directory || ""} ${r.part_text || ""}`.toLowerCase();
+    if (!tokens.every((t) => hay.includes(t))) continue;
+    seen.add(r.id);
+    const body = r.part_text || r.title || "";
+    out.push({
+      id: r.id,
+      agent: "opencode",
+      title: cleanLine(r.title) || r.slug || r.id.slice(0, 8),
+      preview: cleanLine(body, 240),
+      snippet: extractSnippet(body, query),
+      cwd: r.directory || "",
+      updatedAt: parseTimestampMs(r.time_updated),
+      meta: r.model || "",
+      rank: -1,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function searchJsonlHarness(agent, files, query, cwd, limit) {
+  const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return [];
+  const out = [];
+  for (const { file, id, mtime } of files) {
+    let raw = "";
+    try { raw = readTail(file, 512_000); } catch { continue; }
+    // Quick lowercase prefilter before JSON parsing.
+    const rawLower = raw.toLowerCase();
+    if (!tokens.every((t) => rawLower.includes(t))) continue;
+
+    let sessCwd = "", summary = "", firstUser = "", branch = "", matchedText = "";
+    for (const line of raw.split("\n")) {
+      if (!line.startsWith("{")) continue;
+      let o;
+      try { o = JSON.parse(line); } catch { continue; }
+      if (agent === "claude") {
+        if (!sessCwd && typeof o.cwd === "string") sessCwd = o.cwd;
+        if (!branch && typeof o.gitBranch === "string") branch = o.gitBranch;
+        if (o.type === "summary" && typeof o.summary === "string") summary = o.summary;
+        if ((o.type === "user" || o.type === "assistant") && !o.isSidechain && !o.isMeta && o.message) {
+          if (o.type === "user" && Array.isArray(o.message.content) && o.message.content.some((x) => x?.type === "tool_result")) continue;
+          const txt = extractTextBlock(o.message.content);
+          if (!firstUser && o.type === "user" && cleanLine(txt)) firstUser = txt;
+          if (!matchedText && txt && tokens.every((t) => txt.toLowerCase().includes(t))) matchedText = txt;
+        }
+      } else if (agent === "cursor") {
+        if ((o.role === "user" || o.role === "assistant") && o.message) {
+          const txt = extractTextBlock(o.message.content);
+          if (txt.trimStart().startsWith('[{"role":"system"')) continue;
+          const m = /<user_query>\s*([\s\S]*?)\s*<\/user_query>/.exec(txt);
+          const clean = m ? m[1] : txt;
+          if (!firstUser && o.role === "user" && cleanLine(clean)) firstUser = clean;
+          if (!matchedText && clean && tokens.every((t) => clean.toLowerCase().includes(t))) matchedText = clean;
+        }
+      }
+    }
+    if (cwd && sessCwd && !sameCwd(sessCwd, cwd)) continue;
+    if (!matchedText) {
+      const metaHay = `${summary} ${firstUser} ${sessCwd}`.toLowerCase();
+      if (!tokens.every((t) => metaHay.includes(t))) continue;
+      matchedText = summary || firstUser;
+    }
+    out.push({
+      id,
+      agent,
+      title: cleanLine(summary) || cleanLine(firstUser) || id.slice(0, 8),
+      preview: cleanLine(firstUser, 240),
+      snippet: extractSnippet(matchedText, query),
+      cwd: sessCwd,
+      updatedAt: mtime,
+      file,
+      meta: branch,
+      rank: -1,
+    });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function searchClaudeFiles(query, home, cwd, limit) {
+  const base = join(home, ".claude", "projects");
+  if (!existsSync(base)) return [];
+  const files = [];
+  const dirs = cwd && existsSync(claudeProjectDir(cwd, home))
+    ? [claudeProjectDir(cwd, home)]
+    : readdirSync(base).map((d) => join(base, d));
+  for (const dir of dirs) {
+    let entries;
+    try { entries = readdirSync(dir); } catch { continue; }
+    for (const f of entries) {
+      if (!f.endsWith(".jsonl") || f.startsWith("agent-")) continue;
+      const full = join(dir, f);
+      try { files.push({ file: full, id: f.slice(0, -6), mtime: statSync(full).mtimeMs }); } catch { /* ignore */ }
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  return searchJsonlHarness("claude", files.slice(0, 80), query, cwd, limit);
+}
+
+function searchCursorFiles(query, home, cwd, limit) {
+  const base = join(home, ".cursor", "projects");
+  if (!existsSync(base)) return [];
+  const files = [];
+  const dirs = cwd && existsSync(cursorProjectDir(cwd, home))
+    ? [cursorProjectDir(cwd, home)]
+    : readdirSync(base).map((d) => join(base, d));
+  for (const pdir of dirs) {
+    const tdir = join(pdir, "agent-transcripts");
+    if (!existsSync(tdir)) continue;
+    let entries;
+    try { entries = readdirSync(tdir); } catch { continue; }
+    for (const e of entries) {
+      const direct = join(tdir, e);
+      const nested = join(tdir, e, `${e}.jsonl`);
+      const target = e.endsWith(".jsonl") ? direct : existsSync(nested) ? nested : null;
+      if (!target) continue;
+      const id = e.replace(/\.jsonl$/, "").replace(/^agent-/, "");
+      try { files.push({ file: target, id, mtime: statSync(target).mtimeMs }); } catch { /* ignore */ }
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  return searchJsonlHarness("cursor", files.slice(0, 35), query, cwd, limit);
+}
+
+export function searchSessions(query, { agent = "all", cwd = "", limit = 40, home = homedir() } = {}) {
+  const q = String(query ?? "").trim();
+  if (!q) return listSessions(agent, cwd, limit, home);
+  const per = Math.max(12, Math.min(Number(limit) || 40, 40));
+  const want = (id) => agent === "all" || agent === "shell" || agent === id;
+  const all = [];
+  if (want("agy")) all.push(...searchAgyFts(q, home, cwd, per));
+  if (want("pi")) all.push(...searchPiFts(q, home, cwd, per));
+  if (want("codex")) all.push(...searchCodexSql(q, home, cwd, per));
+  if (want("opencode")) all.push(...searchOpencodeSql(q, home, cwd, per));
+  if (want("claude")) all.push(...searchClaudeFiles(q, home, cwd, per));
+  if (want("cursor")) all.push(...searchCursorFiles(q, home, cwd, per));
+
+  const qLower = q.toLowerCase();
+  const seen = new Set();
+  return all
+    .filter((s) => {
+      const k = `${s.agent}:${s.id}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .sort((a, b) => {
+      const aTitle = (a.title || "").toLowerCase().includes(qLower) ? 1 : 0;
+      const bTitle = (b.title || "").toLowerCase().includes(qLower) ? 1 : 0;
+      return (bTitle - aTitle) || ((b.updatedAt || 0) - (a.updatedAt || 0));
+    })
+    .slice(0, Number(limit) || 40);
+}
+
 // ---- CLI entrypoint ----
 function parseArgs(argv) {
   const out = { _: [] };
@@ -757,6 +1082,13 @@ if (isMain) {
       process.stdout.write(JSON.stringify({ ok: true, skills }));
     } else if (cmd === "sessions") {
       const sessions = listSessions(args.agent || "shell", args.cwd || "", Number(args.limit) || 50);
+      process.stdout.write(JSON.stringify({ ok: true, sessions }));
+    } else if (cmd === "search") {
+      const sessions = searchSessions(args.query || "", {
+        agent: args.agent || "all",
+        cwd: args.cwd || "",
+        limit: Number(args.limit) || 40,
+      });
       process.stdout.write(JSON.stringify({ ok: true, sessions }));
     } else if (cmd === "last") {
       const session = args.file
