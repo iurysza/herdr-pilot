@@ -345,7 +345,7 @@ export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
       ],
     },
     {
-      title: "This turn",
+      title: "This session",
       items: [
         {
           key: "y",
@@ -360,24 +360,6 @@ export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
           description: "write to ai-artifacts/chat & open in Files",
           kind: "action",
           action: { type: "save-last" },
-        },
-      ],
-    },
-    {
-      title: "Workflows & session",
-      items: [
-        {
-          key: "c",
-          label: "Spec",
-          description: "OpenSpec stages",
-          kind: "group",
-          items: [
-            { key: "e", label: "Explore", description: "investigate before proposing", kind: "action", action: { type: "stage", text: "/opsx-explore " } },
-            { key: "s", label: "Propose", description: "proposal + specs + tasks", kind: "action", action: { type: "stage", text: "/opsx-propose " } },
-            { key: "a", label: "Apply", description: "implement interactively", kind: "action", action: { type: "stage", text: "/opsx-apply " } },
-            { key: "r", label: "Review", description: "openspec review gate", kind: "action", action: { type: "stage", text: "/tf:openspec-review " } },
-            { key: "x", label: "Archive", description: "merge deltas & archive", kind: "action", action: { type: "stage", text: "/opsx-archive " } },
-          ],
         },
         {
           key: "s",
