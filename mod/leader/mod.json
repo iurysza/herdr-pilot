@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Leader",
+  "overlay": {
+    "kind": "popup",
+    "frame": "none",
+    "at": "top",
+    "offset": 84,
+    "width": 720,
+    "height": 504
+  }
+}

@@ -1,0 +1,44 @@
+# herdr-leader
+
+Native GPUI chord palette, categorized skill picker, and Plannotator launcher for [Herdr App](https://herdr.dev) that works over any coding agent harness.
+
+## Supported harnesses
+
+Detects the focused terminal automatically and adapts skill directories, skill syntax, session commands, and last-response extraction for:
+
+- **Pi** (`/skill:<name> `)
+- **Claude Code** (`/<name> `)
+- **Codex** (`$<name> `)
+- **Antigravity CLI (`agy`)** (`/<name> `)
+- **Cursor** (`/<name> `)
+- **OpenCode** (`/<name> `)
+- **Shell** fallback
+
+## Shortcut & chords (`Cmd+Shift+K`)
+
+| Key | Action |
+| --- | --- |
+| `k` | **Skills** — split-pane fuzzy picker with category chips, live `SKILL.md` preview, `Enter` stages, `Cmd+Enter` sends, `Shift+Enter` opens in Herdr Files |
+| `t` | **Writing style** — skill picker pre-filtered to `writing-style` |
+| `r` | **Plannotator Review** — opens browser diff review for the focused workspace and sends returned feedback straight back to the agent |
+| `a` | **Plannotator Annotate last** — extracts the latest assistant message from any of the 6 harnesses, opens `plannotator annotate-last --stdin`, and sends annotations back to the agent |
+| `p` | **Plannotator…** — diff modes (`u` uncommitted, `l` last commit, `b` branch, `m` merge-base), `i` Inbox, `h` Archive |
+| `y` | **Copy last response** — copies latest assistant reply to clipboard |
+| `w` | **Save last response** — writes latest assistant reply to `ai-artifacts/chat/` and opens it in Files |
+| `c` | **Spec…** — stages OpenSpec workflow commands (`e`/`s`/`a`/`r`/`x`) |
+| `s` | **Session…** — harness-mapped New (`n`), Resume (`s`), Compact (`c`), Exit (`q`) |
+
+## Install
+
+```sh
+ln -s ~/dev/personal/tools/herdr-leader/mod/leader ~/.config/herdr-app/mods/leader
+```
+
+Add `"cmd-shift-k": "mod.open:leader"` to `~/.config/herdr-app/keys.json` under `"global"` (and `"mod:leader": { "cmd-w": "overlay.close", "cmd-shift-w": "overlay.close" }`).
+
+## Checks
+
+```sh
+node mod/leader/check-leader.cjs
+herdr-app check ~/.config/herdr-app/mods/leader
+```

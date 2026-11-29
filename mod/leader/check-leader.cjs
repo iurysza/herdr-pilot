@@ -1,0 +1,183 @@
+#!/usr/bin/env node
+// Unit checks for herdr-leader (model.js + session-extract.mjs).
+const assert = require("node:assert/strict");
+const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+
+async function main() {
+  const model = await import("./model.js");
+  const extract = await import("./session-extract.mjs");
+
+  let passed = 0;
+  const test = (name, fn) => {
+    fn();
+    passed++;
+    console.log(`  ok  ${name}`);
+  };
+
+  console.log("herdr-leader checks:");
+
+  test("detectAgent identifies all 6 harnesses and shell fallback", () => {
+    assert.equal(model.detectAgent({ labels: { "pi.session.file": "/tmp/a.jsonl" } }), "pi");
+    assert.equal(model.detectAgent({ status: { app: "claude-code" } }), "claude");
+    assert.equal(model.detectAgent({ foreground: { argv: ["codex"] } }), "codex");
+    assert.equal(model.detectAgent({ foreground: { argv: ["agy", "--resume", "abc"] } }), "agy");
+    assert.equal(model.detectAgent({ foreground: { argv: ["cursor-agent"] } }), "cursor");
+    assert.equal(model.detectAgent({ foreground: { argv: ["opencode"] } }), "opencode");
+    assert.equal(model.detectAgent({ foreground: { argv: ["-zsh"] } }), "shell");
+  });
+
+  test("harness adapters format skill syntax per harness", () => {
+    assert.equal(model.adapterFor("pi").skillText("pr-review"), "/skill:pr-review ");
+    assert.equal(model.adapterFor("codex").skillText("pr-review"), "$pr-review ");
+    assert.equal(model.adapterFor("claude").skillText("pr-review"), "/pr-review ");
+    assert.equal(model.adapterFor("agy").skillText("pr-review"), "/pr-review ");
+    assert.equal(model.adapterFor("opencode").skillText("pr-review"), "/pr-review ");
+    assert.equal(model.adapterFor("cursor").skillText("pr-review"), "/pr-review ");
+  });
+
+  test("parseSkillFrontmatter handles quotes, folded blocks, and metadata.category", () => {
+    const md = [
+      "---",
+      "name: pr-review",
+      'description: "Reviews GitHub pull requests end to end."',
+      "metadata:",
+      "  category: review-verification",
+      "---",
+      "# PR Review",
+      "First line of body.",
+    ].join("\n");
+    const parsed = model.parseSkillFrontmatter(md);
+    assert.equal(parsed.name, "pr-review");
+    assert.equal(parsed.description, "Reviews GitHub pull requests end to end.");
+    assert.equal(parsed.category, "review-verification");
+    assert.match(parsed.body, /First line of body/);
+
+    const folded = [
+      "---",
+      "name: multi",
+      "description: >",
+      "  Line one",
+      "  line two",
+      "---",
+      "Body",
+    ].join("\n");
+    assert.equal(model.parseSkillFrontmatter(folded).description, "Line one line two");
+  });
+
+  test("filterSkills scores prefix > substring > subsequence and filters by category", () => {
+    const skills = [
+      { name: "writing", description: "Plain English", categoryId: "writing-style", categoryLabel: "Writing & voice", categoryOrder: 0, scope: "global" },
+      { name: "pr-review", description: "GitHub PR review", categoryId: "review-verification", categoryLabel: "Review & verification", categoryOrder: 3, scope: "global" },
+      { name: "plannotator-review", description: "Browser diff review", categoryId: "review-verification", categoryLabel: "Review & verification", categoryOrder: 3, scope: "project" },
+    ];
+    assert.deepEqual(
+      model.filterSkills(skills, "pr").map((s) => s.name),
+      ["pr-review", "plannotator-review"],
+    );
+    assert.deepEqual(
+      model.filterSkills(skills, "", "writing-style").map((s) => s.name),
+      ["writing"],
+    );
+  });
+
+  test("parsePlannotatorOutput respects dismissed, bare approved, annotated, and approval-with-notes", () => {
+    assert.deepEqual(model.parsePlannotatorOutput(""), { shouldSend: false, decision: "dismissed", message: "" });
+    assert.deepEqual(
+      model.parsePlannotatorOutput(JSON.stringify({ decision: "dismissed", message: "ignored" })),
+      { shouldSend: false, decision: "dismissed", message: "" },
+    );
+    assert.deepEqual(
+      model.parsePlannotatorOutput(JSON.stringify({ decision: "approved", message: "" })),
+      { shouldSend: false, decision: "approved", message: "" },
+    );
+    assert.deepEqual(
+      model.parsePlannotatorOutput(JSON.stringify({ decision: "approved", feedback: "Keep this naming." })),
+      { shouldSend: true, decision: "approved", message: "Keep this naming." },
+    );
+    assert.deepEqual(
+      model.parsePlannotatorOutput(JSON.stringify({ decision: "annotated", message: "Fix line 12." })),
+      { shouldSend: true, decision: "annotated", message: "Fix line 12." },
+    );
+    assert.deepEqual(
+      model.parsePlannotatorOutput("Review session closed without feedback."),
+      { shouldSend: false, decision: "dismissed", message: "" },
+    );
+  });
+
+  test("extractLastAssistantText supports all 6 harness transcript formats", () => {
+    // Pi
+    const piRaw = [
+      JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "first" }] } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "latest pi" }] } }),
+    ].join("\n");
+    assert.equal(model.extractLastAssistantText(piRaw), "latest pi");
+
+    // Antigravity CLI
+    const agyRaw = [
+      JSON.stringify({ type: "USER_INPUT", content: "hi" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "latest agy" }),
+    ].join("\n");
+    assert.equal(model.extractLastAssistantText(agyRaw), "latest agy");
+
+    // Claude Code (ignores sidechain)
+    const claudeRaw = [
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "latest claude" }] } }),
+      JSON.stringify({ type: "assistant", isSidechain: true, message: { content: [{ type: "text", text: "sidechain" }] } }),
+    ].join("\n");
+    assert.equal(model.extractLastAssistantText(claudeRaw), "latest claude");
+
+    // Codex
+    const codexRaw = [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "latest codex" } }),
+    ].join("\n");
+    assert.equal(model.extractLastAssistantText(codexRaw), "latest codex");
+
+    // Cursor
+    const cursorRaw = [
+      JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "latest cursor" }] } }),
+    ].join("\n");
+    assert.equal(model.extractLastAssistantText(cursorRaw), "latest cursor");
+
+    // OpenCode
+    const ocRaw = [
+      JSON.stringify({ oc_type: "user", ts: 1, data: { text: "q" } }),
+      JSON.stringify({ oc_type: "assistant", ts: 2, data: {} }),
+      JSON.stringify({ oc_type: "part", ts: 3, data: { type: "text", text: "part 1" } }),
+      JSON.stringify({ oc_type: "part", ts: 4, data: { type: "text", text: "part 2" } }),
+    ].join("\n");
+    assert.equal(model.extractLastAssistantText(ocRaw), "part 1\npart 2");
+  });
+
+  test("scanSkills prioritizes project skills over global and dedupes by name", () => {
+    const root = mkdtempSync(join(tmpdir(), "herdr-leader-test-"));
+    try {
+      const fakeHome = join(root, "home");
+      const fakeCwd = join(root, "repo");
+      mkdirSync(join(fakeHome, ".claude", "skills", "shared"), { recursive: true });
+      mkdirSync(join(fakeCwd, ".claude", "skills", "shared"), { recursive: true });
+      mkdirSync(join(fakeHome, ".agents", "skills", "only-global"), { recursive: true });
+
+      writeFileSync(join(fakeHome, ".claude", "skills", "shared", "SKILL.md"), "---\nname: shared\ndescription: global copy\n---\n");
+      writeFileSync(join(fakeCwd, ".claude", "skills", "shared", "SKILL.md"), "---\nname: shared\ndescription: project copy\nmetadata:\n  category: development\n---\n");
+      writeFileSync(join(fakeHome, ".agents", "skills", "only-global", "SKILL.md"), "---\nname: only-global\ndescription: extra\n---\n");
+
+      const found = extract.scanSkills("claude", fakeCwd, fakeHome);
+      assert.equal(found.length, 2);
+      const shared = found.find((s) => s.name === "shared");
+      assert.equal(shared.scope, "project");
+      assert.equal(shared.description, "project copy");
+      assert.equal(shared.categoryId, "development");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  console.log(`All ${passed} checks passed.`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

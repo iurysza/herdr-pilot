@@ -1,0 +1,1085 @@
+// Herdr Leader: fast harness-agnostic chord palette, categorized skill picker, and Plannotator launcher.
+// Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
+import { View, div, svg } from "gpui-kit";
+import { h_flex, v_flex, Input, InputState } from "gpui-base";
+import {
+  theme,
+  settings,
+  focused,
+  agents,
+  panes,
+  terminals,
+  exec,
+  hc,
+  appHome,
+  checking,
+  run,
+  notify,
+  closeOverlay,
+  props,
+} from "herdr";
+import {
+  AGENTS,
+  adapterFor,
+  baseName,
+  buildHomeSections,
+  categoriesForSkills,
+  detectAgent,
+  filterSkills,
+  flattenSections,
+} from "./model.js";
+
+const MOD = "mods/leader";
+const SKILL_ROW_H = 44;
+const SKILL_LIST_H = 340;
+const CACHE_TTL_MS = 15000;
+
+const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
+const mono = (el) => el.font_family(monoFont());
+
+function alpha(color, share) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color ?? "");
+  if (!m) return color;
+  const hex = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
+  const own = hex.length === 8 ? parseInt(hex.slice(6), 16) : 255;
+  return `#${hex.slice(0, 6)}${Math.round((own * parseInt(share, 16)) / 255).toString(16).padStart(2, "0")}`;
+}
+
+const keycap = (t, label, active = false) =>
+  div()
+    .min_w(20)
+    .h(20)
+    .px(5)
+    .flex()
+    .flex_none()
+    .items_center()
+    .justify_center()
+    .rounded(4)
+    .bg(active ? alpha(t.accent, "26") : alpha(t.foreground, "12"))
+    .text_size(11)
+    .font_semibold()
+    .text_color(active ? t.accent : alpha(t.foreground, "c8"))
+    .child(label);
+
+function shortCategory(label) {
+  const map = {
+    "Writing & voice": "Writing",
+    "Planning & architecture": "Planning",
+    "Development": "Dev",
+    "Review & verification": "Review",
+    "Visual & media": "Media",
+    "Browser & automation": "Browser",
+    "Agents & workspace": "Agents",
+  };
+  return map[label] ?? label;
+}
+
+function skillCache() {
+  return (globalThis.__herdrLeaderSkillCache ??= new Map());
+}
+
+export default class Leader extends View {
+  init(_props, cx) {
+    this.menuFocus = cx.focus_handle();
+    this.mode = "menu"; // "menu" | "picker"
+    this.pickerMode = "skills"; // "skills" | "writing"
+    this.groupStack = []; // [{ label, items }]
+    this.menuIndex = 0;
+    this.query = "";
+    this.categoryId = "all";
+    this.skillIndex = 0;
+    this.skillScrollTop = 0;
+    this.acting = false;
+
+    // Capture the focused terminal target once when the popup opens.
+    const f = focused();
+    const allAgents = agents();
+    const allPanes = panes();
+    const allTerminals = terminals();
+    const targetTerminal = f?.shown || f?.terminal || null;
+    const paneEntry = allPanes.find((p) => p.pane === f?.pane) || allPanes.find((p) => p.terminal === targetTerminal);
+    const agentEntry = allAgents.find((a) => a.address === targetTerminal) || allAgents.find((a) => a.pane === f?.pane);
+    const termEntry = allTerminals.find((t) => t.address === targetTerminal);
+
+    this.target = {
+      terminal: targetTerminal,
+      pane: f?.pane ?? paneEntry?.pane ?? null,
+      cwd: f?.cwd ?? paneEntry?.cwd ?? termEntry?.cwd ?? "",
+      agent: detectAgent(termEntry ?? null, agentEntry ?? paneEntry ?? null),
+    };
+
+    const cached = skillCache().get(`${this.target.agent}:${this.target.cwd}`);
+    this.skills = cached ? cached.skills : [];
+    this.loadingSkills = !cached;
+    this.skillError = null;
+
+    this.input = InputState.new({ placeholder: "Search skills…" });
+    this.input.on("change", (_e, cx) => {
+      this.query = this.input.value();
+      this.skillIndex = 0;
+      this.skillScrollTop = 0;
+      cx.notify();
+    });
+    this.input.on("submit", (_e, cx) => {
+      this.pickCurrentSkill("stage", cx);
+    });
+
+    this.menuFocus.focus();
+
+    if (!checking()) {
+      this.hydrateTargetAndSkills(cx);
+    }
+  }
+
+  scriptsDir() {
+    return `${appHome()}/mods/leader`;
+  }
+
+  hydrateTargetAndSkills(cx) {
+    cx.spawn(async (cx) => {
+      // Refine harness detection via `hc get` in case the terminal's foreground argv is richer than `terminals()`.
+      if (this.target.terminal) {
+        try {
+          const r = await hc(["get", this.target.terminal, "--json"]);
+          if (r.code === 0 && r.stdout.trim()) {
+            const info = JSON.parse(r.stdout);
+            const detected = detectAgent(info);
+            const cwd = info.foreground?.cwd || info.cwd || this.target.cwd;
+            if (detected !== this.target.agent || cwd !== this.target.cwd) {
+              this.target = { ...this.target, agent: detected, cwd };
+              cx.notify();
+            }
+          }
+        } catch { /* keep initial detection */ }
+      }
+
+      const key = `${this.target.agent}:${this.target.cwd}`;
+      const hit = skillCache().get(key);
+      if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+        this.skills = hit.skills;
+        this.loadingSkills = false;
+        cx.notify();
+        return;
+      }
+
+      try {
+        const script = `${this.scriptsDir()}/session-extract.mjs`;
+        const args = [script, "skills", "--agent", this.target.agent];
+        if (this.target.cwd) args.push("--cwd", this.target.cwd);
+        const r = await exec("node", args, { timeout: 8000 });
+        if (r.code === 0 && r.stdout.trim()) {
+          const data = JSON.parse(r.stdout);
+          if (data.ok && Array.isArray(data.skills)) {
+            this.skills = data.skills;
+            this.skillError = null;
+            skillCache().set(key, { at: Date.now(), skills: data.skills });
+          } else {
+            this.skillError = data.error || "Could not load skills";
+          }
+        } else {
+          this.skillError = (r.stderr || "Skill scan failed").trim();
+        }
+      } catch (err) {
+        this.skillError = String(err);
+      } finally {
+        this.loadingSkills = false;
+        cx.notify();
+      }
+    });
+  }
+
+  close() {
+    closeOverlay(props().overlay);
+  }
+
+  currentMenuRows() {
+    if (this.groupStack.length > 0) {
+      const top = this.groupStack[this.groupStack.length - 1];
+      return top.items.map((item) => ({ isSection: false, ...item }));
+    }
+    const writingStyleCount = this.skills.filter((s) => s.categoryId === "writing-style").length;
+    return flattenSections(
+      buildHomeSections(this.target.agent, {
+        skillCount: this.skills.length,
+        writingStyleCount,
+      }),
+    );
+  }
+
+  selectableMenuIndices(rows) {
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (!rows[i].isSection && !rows[i].disabled) out.push(i);
+    }
+    return out;
+  }
+
+  clampMenuIndex(rows) {
+    const valid = this.selectableMenuIndices(rows);
+    if (!valid.length) return -1;
+    if (valid.includes(this.menuIndex)) return this.menuIndex;
+    return valid[0];
+  }
+
+  moveMenu(delta, cx) {
+    const rows = this.currentMenuRows();
+    const valid = this.selectableMenuIndices(rows);
+    if (!valid.length) return;
+    const pos = valid.indexOf(this.menuIndex);
+    const nextPos = pos < 0 ? 0 : (pos + delta + valid.length) % valid.length;
+    this.menuIndex = valid[nextPos];
+    cx.notify();
+  }
+
+  enterPicker(mode, cx) {
+    this.mode = "picker";
+    this.pickerMode = mode;
+    this.categoryId = mode === "writing" ? "writing-style" : "all";
+    this.query = "";
+    this.skillIndex = 0;
+    this.skillScrollTop = 0;
+    this.input.set_value("");
+    this.input.focus();
+    cx.notify();
+  }
+
+  leavePicker(cx) {
+    this.mode = "menu";
+    this.menuFocus.focus();
+    cx.notify();
+  }
+
+  goBack(cx) {
+    if (this.mode === "picker") {
+      this.leavePicker(cx);
+      return;
+    }
+    if (this.groupStack.length > 0) {
+      this.groupStack.pop();
+      this.menuIndex = 0;
+      cx.notify();
+      return;
+    }
+    this.close();
+  }
+
+  // Stage text into the focused terminal's prompt without pressing Enter.
+  stageText(text, cx) {
+    if (!text) return;
+    if (this.acting) return;
+    this.acting = true;
+    cx.write_to_clipboard(text);
+    this.close();
+    if (this.target.pane) run("pane.focus", { pane: this.target.pane });
+    run("terminal.paste");
+  }
+
+  // Send text + Enter directly to the focused terminal via `hc send`.
+  sendText(text) {
+    if (!text) return;
+    if (!this.target.terminal) {
+      notify({ title: "No focused terminal", body: "Focus an agent terminal first.", level: "warning" });
+      this.close();
+      return;
+    }
+    if (this.acting) return;
+    this.acting = true;
+    const t = this.target.terminal;
+    // Detached so closing the overlay never cancels the send.
+    exec("sh", ["-c", 'nohup hc send "$1" "$2" >/dev/null 2>&1 </dev/null &', "sh", t, text]);
+    this.close();
+  }
+
+  launchDetachedBridge(subcommand, extraArgs = [], toast = null) {
+    if (this.acting) return;
+    this.acting = true;
+    const bridge = `${this.scriptsDir()}/plannotator-bridge.mjs`;
+    exec("sh", [
+      "-c",
+      'nohup node "$1" "$2" "${@:3}" >/dev/null 2>&1 </dev/null &',
+      "sh",
+      bridge,
+      subcommand,
+      ...extraArgs,
+    ]);
+    if (toast) notify(toast);
+    this.close();
+  }
+
+  openInFiles(absPath) {
+    if (!absPath) return;
+    this.close();
+    run("layout.select", { stack: "panel-body", child: "files" });
+    run("layout.show", { id: "panel" });
+    run(`t3-files.open:${absPath}`);
+  }
+
+  runCopyOrSaveLast(kind, cx) {
+    if (!this.target.terminal) {
+      notify({ title: "No focused terminal", body: "Focus an agent terminal first.", level: "warning" });
+      this.close();
+      return;
+    }
+    if (this.acting) return;
+    this.acting = true;
+    const bridge = `${this.scriptsDir()}/plannotator-bridge.mjs`;
+    const args = [bridge, kind, "--terminal", this.target.terminal];
+    if (this.target.cwd) args.push("--cwd", this.target.cwd);
+
+    cx.spawn(async () => {
+      try {
+        const r = await exec("node", args, { timeout: 10000 });
+        const data = r.stdout.trim() ? JSON.parse(r.stdout) : null;
+        if (r.code !== 0 || !data?.ok) {
+          notify({
+            title: kind === "copy-last" ? "Copy last response failed" : "Save last response failed",
+            body: data?.error || r.stderr.trim() || "Unknown error",
+            level: "error",
+          });
+          this.close();
+          return;
+        }
+        if (kind === "copy-last") {
+          notify({ title: "Copied last response", body: `${data.chars} chars (${AGENTS[data.agent]?.label ?? data.agent})`, level: "success" });
+          this.close();
+        } else {
+          notify({ title: "Saved last response", body: data.path, level: "success" });
+          this.openInFiles(data.path);
+        }
+      } catch (err) {
+        notify({ title: "Herdr Leader", body: String(err), level: "error" });
+        this.close();
+      }
+    });
+  }
+
+  activateMenuItem(item, cx) {
+    if (!item || item.isSection || item.disabled) return;
+    if (item.kind === "picker") {
+      this.enterPicker(item.pickerMode || "skills", cx);
+      return;
+    }
+    if (item.kind === "group") {
+      this.groupStack.push({ label: item.label, items: item.items });
+      this.menuIndex = 0;
+      cx.notify();
+      return;
+    }
+    const act = item.action;
+    if (!act) return;
+
+    if (act.type === "stage") {
+      this.stageText(act.text, cx);
+      return;
+    }
+    if (act.type === "send") {
+      this.sendText(act.text);
+      return;
+    }
+    if (act.type === "plannotator-review") {
+      const cwd = this.target.cwd;
+      if (!cwd) {
+        notify({ title: "Plannotator Review", body: "No workspace directory on focused terminal.", level: "warning" });
+        this.close();
+        return;
+      }
+      const extra = ["--cwd", cwd];
+      if (this.target.terminal) extra.push("--terminal", this.target.terminal);
+      if (act.diffType) extra.push("--diff-type", act.diffType);
+      this.launchDetachedBridge("review", extra, {
+        title: "Opening Plannotator Review",
+        body: `${baseName(cwd)}${act.diffType ? ` (${act.diffType})` : ""}`,
+        level: "info",
+      });
+      return;
+    }
+    if (act.type === "plannotator-last") {
+      if (!this.target.terminal) {
+        notify({ title: "Plannotator Annotate Last", body: "Focus an agent terminal first.", level: "warning" });
+        this.close();
+        return;
+      }
+      const extra = ["--terminal", this.target.terminal];
+      if (this.target.cwd) extra.push("--cwd", this.target.cwd);
+      this.launchDetachedBridge("annotate-last", extra, {
+        title: "Opening Plannotator",
+        body: `Annotating last ${AGENTS[this.target.agent]?.label ?? "agent"} response`,
+        level: "info",
+      });
+      return;
+    }
+    if (act.type === "plannotator-inbox") {
+      this.launchDetachedBridge("inbox");
+      return;
+    }
+    if (act.type === "plannotator-archive") {
+      this.launchDetachedBridge("archive");
+      return;
+    }
+    if (act.type === "copy-last") {
+      this.runCopyOrSaveLast("copy-last", cx);
+      return;
+    }
+    if (act.type === "save-last") {
+      this.runCopyOrSaveLast("save-last", cx);
+    }
+  }
+
+  filteredSkills() {
+    const cat = this.pickerMode === "writing" ? "writing-style" : this.categoryId;
+    return filterSkills(this.skills, this.query, cat);
+  }
+
+  ensureSkillVisible(index, count) {
+    const maxTop = Math.max(0, count * SKILL_ROW_H - SKILL_LIST_H);
+    let top = Math.max(0, Math.min(this.skillScrollTop, maxTop));
+    if (index * SKILL_ROW_H < top) top = index * SKILL_ROW_H;
+    else if ((index + 1) * SKILL_ROW_H > top + SKILL_LIST_H) top = (index + 1) * SKILL_ROW_H - SKILL_LIST_H;
+    this.skillScrollTop = Math.max(0, Math.min(top, maxTop));
+  }
+
+  moveSkill(delta, cx) {
+    const list = this.filteredSkills();
+    if (!list.length) return;
+    this.skillIndex = (this.skillIndex + delta + list.length) % list.length;
+    this.ensureSkillVisible(this.skillIndex, list.length);
+    cx.notify();
+  }
+
+  cycleCategory(delta, cx) {
+    if (this.pickerMode === "writing") return;
+    const cats = categoriesForSkills(this.skills);
+    if (cats.length <= 1) return;
+    const idx = Math.max(0, cats.findIndex((c) => c.id === this.categoryId));
+    const next = cats[(idx + delta + cats.length) % cats.length];
+    this.categoryId = next.id;
+    this.skillIndex = 0;
+    this.skillScrollTop = 0;
+    cx.notify();
+  }
+
+  pickCurrentSkill(how, cx) {
+    const list = this.filteredSkills();
+    const skill = list[this.skillIndex];
+    if (!skill) return;
+    if (how === "open") {
+      this.openInFiles(skill.path);
+      return;
+    }
+    const text = adapterFor(this.target.agent).skillText(skill.name);
+    if (how === "send") {
+      this.sendText(text.trim());
+      return;
+    }
+    this.stageText(text, cx);
+  }
+
+  handleMenuKey(e, cx) {
+    const rows = this.currentMenuRows();
+    if (e.key === "escape" || e.key === "backspace" || e.key === "left" || (e.key === "h" && e.modifiers.control)) {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.key === "down" || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+      cx.stop_propagation();
+      this.moveMenu(1, cx);
+      return;
+    }
+    if (e.key === "up" || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+      cx.stop_propagation();
+      this.moveMenu(-1, cx);
+      return;
+    }
+    if (e.key === "enter" || e.key === "right" || (e.modifiers.control && e.key === "l")) {
+      cx.stop_propagation();
+      const idx = this.clampMenuIndex(rows);
+      if (idx >= 0) this.activateMenuItem(rows[idx], cx);
+      return;
+    }
+    // Single-letter chord jump (no modifiers).
+    if (!e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && e.key_char && /^[a-zA-Z]$/.test(e.key_char)) {
+      const ch = e.key_char.toLowerCase();
+      const hit = rows.find((r) => !r.isSection && !r.disabled && r.key === ch);
+      if (hit) {
+        cx.stop_propagation();
+        this.activateMenuItem(hit, cx);
+      }
+    }
+  }
+
+  handlePickerKey(e, cx) {
+    if (e.key === "escape") {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.modifiers.control && e.key === "h" && !this.query) {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.key === "down" || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+      cx.stop_propagation();
+      this.moveSkill(1, cx);
+      return;
+    }
+    if (e.key === "up" || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+      cx.stop_propagation();
+      this.moveSkill(-1, cx);
+      return;
+    }
+    if (e.key === "tab") {
+      cx.stop_propagation();
+      this.cycleCategory(e.modifiers.shift ? -1 : 1, cx);
+      return;
+    }
+    if (e.key === "enter" && e.modifiers.shift) {
+      cx.stop_propagation();
+      this.pickCurrentSkill("open", cx);
+      return;
+    }
+    if (e.key === "enter" && (e.modifiers.platform || e.modifiers.control)) {
+      cx.stop_propagation();
+      this.pickCurrentSkill("send", cx);
+    }
+  }
+
+  renderHeader(t) {
+    const agentMeta = AGENTS[this.target.agent] ?? AGENTS.shell;
+    const toneColor = t[agentMeta.tone] ?? t.dim;
+    const parts = ["Leader"];
+    if (this.mode === "picker") {
+      parts.push(this.pickerMode === "writing" ? "Writing style" : "Skills");
+    } else {
+      for (const g of this.groupStack) parts.push(g.label);
+    }
+    const isNested = parts.length > 1;
+    const folder = baseName(this.target.cwd);
+
+    return h_flex()
+      .h(42)
+      .px(16)
+      .gap(8)
+      .flex_none()
+      .items_center()
+      .justify_between()
+      .border_b(1)
+      .border_color(alpha(t.foreground, "10"))
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .min_w(0)
+          .when(isNested, (el) =>
+            el.child(
+              div()
+                .id("leader-back")
+                .px(5)
+                .py(2)
+                .rounded(4)
+                .cursor_pointer()
+                .text_size(12)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.goBack(cx))
+                .child("←"),
+            ),
+          )
+          .child(
+            div()
+              .text_size(13)
+              .font_semibold()
+              .text_color(t.foreground)
+              .truncate()
+              .child(parts.join("  ›  ")),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .flex_none()
+          .when(Boolean(folder), (el) =>
+            el.child(
+              h_flex()
+                .gap(4)
+                .items_center()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(svg(`${MOD}/icons/folder.svg`).size(12).flex_none().text_color(t.dim))
+                .child(div().max_w(160).truncate().child(folder)),
+            ),
+          )
+          .child(
+            h_flex()
+              .h(22)
+              .px(8)
+              .gap(5)
+              .items_center()
+              .rounded(999)
+              .bg(alpha(toneColor, "1a"))
+              .child(svg(`${MOD}/icons/terminal.svg`).size(11).flex_none().text_color(toneColor))
+              .child(div().text_size(11).font_medium().text_color(toneColor).child(agentMeta.label)),
+          ),
+      );
+  }
+
+  renderMenuBody(t) {
+    const rows = this.currentMenuRows();
+    const lit = this.clampMenuIndex(rows);
+    this.menuIndex = lit;
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .px(10)
+      .py(8)
+      .gap(2)
+      .overflow_y_scroll()
+      .children(
+        rows.map((row, idx) => {
+          if (row.isSection) {
+            return div()
+              .px(8)
+              .pt(idx === 0 ? 2 : 7)
+              .pb(2)
+              .text_size(10)
+              .font_semibold()
+              .text_color(t.dim)
+              .child(row.title.toUpperCase());
+          }
+          const active = idx === lit;
+          const hasSub = row.kind === "group" || row.kind === "picker";
+          return h_flex()
+            .id(`menu-row-${this.groupStack.length}-${row.key}-${idx}`)
+            .h(31)
+            .px(8)
+            .gap(10)
+            .rounded(6)
+            .items_center()
+            .flex_none()
+            .when(!row.disabled, (el) => el.cursor_pointer())
+            .when(row.disabled, (el) => el.opacity(0.42))
+            .when(active && !row.disabled, (el) => el.bg(t.selected))
+            .on_hover((over, cx) => {
+              if (over && !row.disabled && this.menuIndex !== idx) {
+                this.menuIndex = idx;
+                cx.notify();
+              }
+            })
+            .on_click((_e, cx) => this.activateMenuItem(row, cx))
+            .child(keycap(t, row.key, active))
+            .child(
+              div()
+                .w(156)
+                .flex_none()
+                .truncate()
+                .font_medium()
+                .text_color(active ? t.foreground : alpha(t.foreground, "e6"))
+                .child(row.label),
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12)
+                .text_color(t.dim)
+                .child(row.description ?? ""),
+            )
+            .when(hasSub, (el) =>
+              el.child(svg(`${MOD}/icons/chevron-right.svg`).size(13).flex_none().text_color(active ? t.foreground : t.dim)),
+            );
+        }),
+      );
+  }
+
+  renderCategoryBar(t) {
+    if (this.pickerMode === "writing") return null;
+    const cats = categoriesForSkills(this.skills);
+    if (cats.length <= 2) return null;
+
+    return h_flex()
+      .h(34)
+      .px(14)
+      .gap(6)
+      .flex_none()
+      .items_center()
+      .border_b(1)
+      .border_color(alpha(t.foreground, "0d"))
+      .overflow_hidden()
+      .children(
+        cats.map((cat) => {
+          const active = cat.id === this.categoryId;
+          return h_flex()
+            .id(`cat-${cat.id}`)
+            .h(22)
+            .px(8)
+            .gap(4)
+            .flex_none()
+            .items_center()
+            .rounded(999)
+            .cursor_pointer()
+            .text_size(11)
+            .font_medium()
+            .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+            .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .on_click((_e, cx) => {
+              this.categoryId = cat.id;
+              this.skillIndex = 0;
+              this.skillScrollTop = 0;
+              cx.notify();
+            })
+            .child(shortCategory(cat.label))
+            .child(
+              div()
+                .text_size(10)
+                .text_color(active ? alpha(t.solid_foreground, "b8") : t.dim)
+                .child(String(cat.count)),
+            );
+        }),
+      );
+  }
+
+  renderSkillList(t, list) {
+    if (this.loadingSkills && !list.length) {
+      return v_flex().w(304).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("Scanning skills…");
+    }
+    if (this.skillError && !list.length) {
+      return v_flex().w(304).h(SKILL_LIST_H).flex_none().p(16).text_size(12).text_color(t.blocked).child(this.skillError);
+    }
+    if (!list.length) {
+      return v_flex().w(304).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("No matching skills");
+    }
+
+    const total = list.length;
+    const maxTop = Math.max(0, total * SKILL_ROW_H - SKILL_LIST_H);
+    const top = Math.max(0, Math.min(this.skillScrollTop, maxTop));
+    this.skillScrollTop = top;
+    const first = Math.floor(top / SKILL_ROW_H);
+    const end = Math.min(total, Math.ceil((top + SKILL_LIST_H) / SKILL_ROW_H));
+    const rows = [];
+
+    for (let i = first; i < end; i++) {
+      const sk = list[i];
+      const active = i === this.skillIndex;
+      rows.push(
+        v_flex()
+          .id(`skill-row-${sk.name}`)
+          .absolute()
+          .left(6)
+          .right(6)
+          .top(i * SKILL_ROW_H - top)
+          .h(SKILL_ROW_H - 2)
+          .px(8)
+          .py(4)
+          .rounded(6)
+          .justify_center()
+          .cursor_pointer()
+          .when(active, (el) => el.bg(t.selected))
+          .on_hover((over, cx) => {
+            if (over && this.skillIndex !== i) {
+              this.skillIndex = i;
+              cx.notify();
+            }
+          })
+          .on_click((_e, cx) => {
+            this.skillIndex = i;
+            this.pickCurrentSkill("stage", cx);
+          })
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .min_w(0)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(12.5)
+                  .font_medium()
+                  .text_color(active ? t.foreground : alpha(t.foreground, "e0"))
+                  .child(sk.name),
+              )
+              .when(sk.scope === "project", (el) =>
+                el.child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(alpha(t.accent, "20"))
+                    .text_size(9.5)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child("local"),
+                ),
+              ),
+          )
+          .child(
+            div()
+              .min_w(0)
+              .truncate()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(sk.description || sk.categoryLabel),
+          ),
+      );
+    }
+
+    return div()
+      .id("skill-list")
+      .w(304)
+      .h(SKILL_LIST_H)
+      .flex_none()
+      .relative()
+      .overflow_hidden()
+      .on_scroll_wheel((e, cx) => {
+        cx.stop_propagation();
+        const zoom = Number(settings()?.zoom) || 1;
+        const next = Math.max(0, Math.min(this.skillScrollTop - e.delta.y / zoom, maxTop));
+        if (next !== this.skillScrollTop) {
+          this.skillScrollTop = next;
+          cx.notify();
+        }
+      })
+      .children(rows);
+  }
+
+  renderSkillDetail(t, skill) {
+    if (!skill) {
+      return v_flex()
+        .flex_1()
+        .min_w(0)
+        .p(16)
+        .items_center()
+        .justify_center()
+        .text_size(12)
+        .text_color(t.dim)
+        .child("Select a skill to preview");
+    }
+
+    const staged = adapterFor(this.target.agent).skillText(skill.name);
+    const shortPath = skill.path.replace(/^\/Users\/[^/]+/, "~");
+
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .h(SKILL_LIST_H)
+      .p(14)
+      .gap(10)
+      .overflow_hidden()
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .min_w(0)
+              .truncate()
+              .text_size(15)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(skill.name),
+          )
+          .child(
+            div()
+              .px(7)
+              .py(2)
+              .flex_none()
+              .rounded(999)
+              .bg(alpha(t.foreground, "10"))
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.muted)
+              .child(skill.categoryLabel),
+          ),
+      )
+      .child(
+        h_flex()
+          .px(9)
+          .py(6)
+          .gap(8)
+          .items_center()
+          .rounded(6)
+          .bg(alpha(t.foreground, "08"))
+          .border_1()
+          .border_color(alpha(t.foreground, "10"))
+          .child(div().text_size(10.5).text_color(t.dim).child("STAGES"))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.accent).child(staged))),
+      )
+      .child(
+        div()
+          .text_size(12.5)
+          .line_height("18px")
+          .text_color(alpha(t.foreground, "dc"))
+          .child(skill.description || "No description in frontmatter."),
+      )
+      .when(Boolean(skill.preview), (el) =>
+        el.child(
+          v_flex()
+            .flex_1()
+            .min_h(0)
+            .p(9)
+            .rounded(6)
+            .bg(alpha(t.foreground, "05"))
+            .overflow_hidden()
+            .child(
+              mono(
+                div()
+                  .text_size(11)
+                  .line_height("15px")
+                  .text_color(t.dim)
+                  .child(skill.preview),
+              ),
+            ),
+        ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .pt(2)
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath)))
+          .child(
+            div()
+              .id("open-skill-btn")
+              .px(7)
+              .py(3)
+              .flex_none()
+              .rounded(5)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.input)
+              .cursor_pointer()
+              .text_size(11)
+              .font_medium()
+              .text_color(t.foreground)
+              .hover((s) => s.opacity(0.85))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openInFiles(skill.path);
+              })
+              .child("Open in Files"),
+          ),
+      );
+  }
+
+  renderPickerBody(t) {
+    const list = this.filteredSkills();
+    if (this.skillIndex >= list.length) this.skillIndex = Math.max(0, list.length - 1);
+    const activeSkill = list[this.skillIndex] ?? null;
+    const catBar = this.renderCategoryBar(t);
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .on_key_down((e, cx) => this.handlePickerKey(e, cx))
+      .child(
+        h_flex()
+          .h(40)
+          .px(14)
+          .gap(8)
+          .flex_none()
+          .items_center()
+          .border_b(1)
+          .border_color(alpha(t.foreground, "10"))
+          .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
+          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(
+            div()
+              .flex_none()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(`${list.length} / ${this.skills.length}`),
+          ),
+      )
+      .when(Boolean(catBar), (el) => el.child(catBar))
+      .child(
+        h_flex()
+          .flex_1()
+          .min_h(0)
+          .py(4)
+          .child(this.renderSkillList(t, list))
+          .child(div().w(1).h_full().flex_none().bg(alpha(t.foreground, "10")))
+          .child(this.renderSkillDetail(t, activeSkill)),
+      );
+  }
+
+  renderFooter(t) {
+    const hints =
+      this.mode === "picker"
+        ? [
+            ["↵", "stage"],
+            ["⌘ ↵", "send"],
+            ["⇧ ↵", "open file"],
+            ...(this.pickerMode === "skills" ? [["tab", "category"]] : []),
+            ["esc", "back"],
+          ]
+        : [
+            ["a-z", "jump"],
+            ["↑ ↓", "move"],
+            ["↵", "select"],
+            ["esc", this.groupStack.length ? "back" : "close"],
+          ];
+
+    return h_flex()
+      .h(38)
+      .px(14)
+      .gap(12)
+      .flex_none()
+      .items_center()
+      .justify_between()
+      .rounded_b(15)
+      .border_t(1)
+      .border_color(alpha(t.foreground, "10"))
+      .bg(alpha(t.foreground, "05"))
+      .text_size(11.5)
+      .text_color(t.muted)
+      .child(
+        h_flex()
+          .gap(12)
+          .items_center()
+          .children(
+            hints.map(([keys, what]) =>
+              h_flex()
+                .gap(4)
+                .items_center()
+                .children(keys.split(" ").map((k) => keycap(t, k)))
+                .child(what),
+            ),
+          ),
+      )
+      .child(
+        div()
+          .text_size(11)
+          .text_color(t.dim)
+          .child("⌘⇧K"),
+      );
+  }
+
+  render() {
+    const t = theme();
+    const isMenu = this.mode === "menu";
+
+    return v_flex()
+      .id("leader-root")
+      .size_full()
+      .min_h(0)
+      .rounded(16)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.popover)
+      .shadow_2xl()
+      .text_size(13)
+      .line_height("18px")
+      .when(isMenu, (el) => el.track_focus(this.menuFocus).on_key_down((e, cx) => this.handleMenuKey(e, cx)))
+      .child(this.renderHeader(t))
+      .child(isMenu ? this.renderMenuBody(t) : this.renderPickerBody(t))
+      .child(this.renderFooter(t));
+  }
+}

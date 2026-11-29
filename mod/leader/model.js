@@ -1,0 +1,506 @@
+// Pure logic for herdr-leader (zero `herdr` or `gpui-kit` imports so Node checks run directly).
+// Harness detection, per-harness command/skill adapters, skill frontmatter & categories,
+// fuzzy search, home chord menu, last-response extraction, and Plannotator result parsing.
+
+export const AGENTS = {
+  pi: { id: "pi", label: "Pi", tone: "ansi5" },
+  agy: { id: "agy", label: "Antigravity", tone: "ansi4" },
+  claude: { id: "claude", label: "Claude Code", tone: "ansi3" },
+  codex: { id: "codex", label: "Codex", tone: "ansi2" },
+  cursor: { id: "cursor", label: "Cursor", tone: "ansi6" },
+  opencode: { id: "opencode", label: "OpenCode", tone: "ansi4" },
+  shell: { id: "shell", label: "Shell", tone: "dim" },
+};
+
+const APP_MAP = {
+  pi: "pi",
+  antigravity: "agy", agy: "agy",
+  "claude-code": "claude", claude: "claude",
+  codex: "codex",
+  cursor: "cursor", "cursor-agent": "cursor",
+  opencode: "opencode",
+};
+
+const BIN_MAP = { ...APP_MAP, agent: "cursor" };
+
+export const baseName = (p) => (p ? String(p).replace(/\/+$/, "").split("/").pop() || "" : "");
+
+export function detectAgent(info, agentEntry = null) {
+  if (info?.labels?.["pi.session.file"] || info?.labels?.["pi.session"]?.startsWith("/")) return "pi";
+  for (const raw of [info?.status?.app, agentEntry?.app, agentEntry?.program?.key]) {
+    const hit = typeof raw === "string" ? APP_MAP[raw.toLowerCase()] : null;
+    if (hit) return hit;
+  }
+  const cmds = [info?.foreground?.argv?.[0], info?.foreground?.name, info?.argv?.[0]];
+  for (const raw of cmds) {
+    if (typeof raw !== "string" || !raw) continue;
+    const base = baseName(raw).replace(/^-+/, "").toLowerCase();
+    if (BIN_MAP[base]) return BIN_MAP[base];
+  }
+  for (const arg of [...(info?.foreground?.argv ?? []), ...(info?.argv ?? [])]) {
+    if (typeof arg !== "string" || !arg || arg.startsWith("-")) continue;
+    const base = baseName(arg).toLowerCase();
+    if (APP_MAP[base]) return APP_MAP[base];
+  }
+  return "shell";
+}
+
+export function extractFlag(argv, flags) {
+  if (!Array.isArray(argv)) return null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (typeof a !== "string") continue;
+    if (flags.includes(a) && typeof argv[i + 1] === "string" && !argv[i + 1].startsWith("-")) return argv[i + 1];
+    for (const f of flags) {
+      if (a.startsWith(f + "=")) return a.slice(f.length + 1) || null;
+    }
+  }
+  return null;
+}
+
+// Per-harness adapters: skill invocation syntax, skill directories, and session commands.
+export const HARNESS_ADAPTERS = {
+  pi: {
+    skillText: (name) => `/skill:${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.pi/skills`, `${cwd}/.agents/skills`] : []),
+      `${home}/.pi/agent/skills`,
+      `${home}/.agents/skills`,
+    ],
+    session: { new: "/new", resume: "/resume", compact: "/compact", quit: "/quit" },
+  },
+  claude: {
+    skillText: (name) => `/${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.claude/skills`, `${cwd}/.agents/skills`] : []),
+      `${home}/.claude/skills`,
+      `${home}/.agents/skills`,
+    ],
+    session: { new: "/clear", resume: "/resume", compact: "/compact", quit: "/exit" },
+  },
+  codex: {
+    skillText: (name) => `$${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.agents/skills`] : []),
+      `${home}/.codex/skills`,
+      `${home}/.agents/skills`,
+    ],
+    session: { new: "/new", resume: "/resume", compact: "/compact", quit: "/exit" },
+  },
+  agy: {
+    skillText: (name) => `/${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.agents/skills`] : []),
+      `${home}/.gemini/config/skills`,
+      `${home}/.agents/skills`,
+    ],
+    session: { new: "/new", resume: null, compact: "/compact", quit: "/exit" },
+  },
+  cursor: {
+    skillText: (name) => `/${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.cursor/skills`, `${cwd}/.agents/skills`] : []),
+      `${home}/.cursor/skills`,
+      `${home}/.agents/skills`,
+    ],
+    session: { new: "/new", resume: null, compact: "/compact", quit: "/exit" },
+  },
+  opencode: {
+    skillText: (name) => `/${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.opencode/skills`, `${cwd}/.agents/skills`] : []),
+      `${home}/.config/opencode/skills`,
+      `${home}/.agents/skills`,
+    ],
+    session: { new: "/new", resume: "/sessions", compact: "/compact", quit: "/exit" },
+  },
+  shell: {
+    skillText: (name) => `/${name} `,
+    skillDirs: (home, cwd) => [
+      ...(cwd ? [`${cwd}/.agents/skills`, `${cwd}/.claude/skills`, `${cwd}/.pi/skills`] : []),
+      `${home}/.agents/skills`,
+      `${home}/.claude/skills`,
+      `${home}/.pi/agent/skills`,
+    ],
+    session: { new: null, resume: null, compact: null, quit: null },
+  },
+};
+
+export const adapterFor = (agentId) => HARNESS_ADAPTERS[agentId] ?? HARNESS_ADAPTERS.shell;
+
+// Skill categories matching Pi Leader Key's ordering.
+export const SKILL_CATEGORIES = [
+  { id: "writing-style", label: "Writing & voice", order: 0 },
+  { id: "planning-architecture", label: "Planning & architecture", order: 1 },
+  { id: "development", label: "Development", order: 2 },
+  { id: "review-verification", label: "Review & verification", order: 3 },
+  { id: "visual-media", label: "Visual & media", order: 4 },
+  { id: "browser-automation", label: "Browser & automation", order: 5 },
+  { id: "agent-workspace", label: "Agents & workspace", order: 6 },
+];
+
+export const OTHER_CATEGORY = { id: "other", label: "Other", order: 9999 };
+const CATEGORY_BY_ID = new Map(SKILL_CATEGORIES.map((c) => [c.id, c]));
+
+function titleize(id) {
+  return id.split(/[^a-zA-Z0-9]+/).filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || id;
+}
+
+export function resolveCategory(categoryId) {
+  if (!categoryId || categoryId === OTHER_CATEGORY.id) return OTHER_CATEGORY;
+  return CATEGORY_BY_ID.get(categoryId) ?? { id: categoryId, label: titleize(categoryId), order: SKILL_CATEGORIES.length };
+}
+
+function unquoteYaml(val) {
+  const s = val.trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, " ");
+  }
+  return s;
+}
+
+// Lightweight frontmatter parser for SKILL.md (handles quoted strings, folded/literal blocks, and nested metadata.category).
+export function parseSkillFrontmatter(content) {
+  if (typeof content !== "string" || !content.startsWith("---")) {
+    return { name: "", description: "", category: undefined, body: content ?? "" };
+  }
+  const end = content.indexOf("\n---", 3);
+  if (end < 0) return { name: "", description: "", category: undefined, body: content };
+  const fm = content.slice(3, end).replace(/^\r?\n/, "");
+  const body = content.slice(end + 4).replace(/^\r?\n/, "");
+
+  let name = "", description = "", category = undefined;
+  let inMetadata = false;
+  const lines = fm.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) inMetadata = false;
+    const m = /^(\s*)([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const [, pad, key, rawVal] = m;
+    if (pad.length === 0) {
+      if (key === "metadata") { inMetadata = true; continue; }
+      if (key === "name") { name = unquoteYaml(rawVal); continue; }
+      if (key === "description") {
+        if (rawVal === "|" || rawVal === ">" || rawVal === "|-" || rawVal === ">-" || rawVal === "") {
+          const buf = [];
+          while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || !lines[i + 1].trim())) {
+            i++;
+            if (lines[i].trim()) buf.push(lines[i].trim());
+          }
+          description = buf.join(" ");
+        } else {
+          description = unquoteYaml(rawVal);
+        }
+      }
+    } else if (inMetadata && key === "category") {
+      const c = unquoteYaml(rawVal);
+      if (c) category = c;
+    }
+  }
+  return { name, description, category, body };
+}
+
+export function previewOfBody(body, maxLines = 8, maxChars = 420) {
+  if (typeof body !== "string" || !body.trim()) return "";
+  const lines = body
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l, idx, arr) => !(l === "" && (idx === 0 || arr[idx - 1] === "")))
+    .slice(0, maxLines);
+  const joined = lines.join("\n").trim();
+  return joined.length > maxChars ? joined.slice(0, maxChars - 1).trimEnd() + "…" : joined;
+}
+
+// Fuzzy scoring: exact prefix > substring > ordered subsequence across name, category, description.
+export function scoreSkill(skill, rawQuery) {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return 1;
+  const name = skill.name.toLowerCase();
+  const cat = (skill.categoryLabel ?? "").toLowerCase();
+  const desc = (skill.description ?? "").toLowerCase();
+  if (name === q) return 1000;
+  if (name.startsWith(q)) return 800 - (name.length - q.length);
+  const idx = name.indexOf(q);
+  if (idx >= 0) return 600 - idx * 4;
+  // Ordered subsequence on name
+  let ni = 0, span = 0, first = -1;
+  for (let qi = 0; qi < q.length; qi++) {
+    const pos = name.indexOf(q[qi], ni);
+    if (pos < 0) { ni = -1; break; }
+    if (first < 0) first = pos;
+    span = pos - first;
+    ni = pos + 1;
+  }
+  if (ni >= 0) return 400 - span * 2;
+  const hay = `${cat} ${desc}`;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.every((t) => hay.includes(t) || name.includes(t))) {
+    return 200 + (cat.includes(q) ? 50 : 0);
+  }
+  return 0;
+}
+
+export function filterSkills(skills, query = "", categoryId = "all") {
+  const scoped = categoryId && categoryId !== "all"
+    ? skills.filter((s) => s.categoryId === categoryId)
+    : skills;
+  const q = query.trim();
+  if (!q) {
+    return [...scoped].sort((a, b) =>
+      (a.categoryOrder ?? 9999) - (b.categoryOrder ?? 9999)
+      || (a.scope === "project" ? 0 : 1) - (b.scope === "project" ? 0 : 1)
+      || a.name.localeCompare(b.name));
+  }
+  return scoped
+    .map((s) => ({ s, score: scoreSkill(s, q) }))
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score || a.s.name.localeCompare(b.s.name))
+    .map(({ s }) => s);
+}
+
+export function categoriesForSkills(skills) {
+  const counts = new Map();
+  for (const s of skills) {
+    const prev = counts.get(s.categoryId);
+    if (prev) prev.count++;
+    else counts.set(s.categoryId, { id: s.categoryId, label: s.categoryLabel, order: s.categoryOrder, count: 1 });
+  }
+  const sorted = [...counts.values()].sort((a, b) => a.order - b.order || a.label.localeCompare(b.label));
+  return [{ id: "all", label: "All", order: -1, count: skills.length }, ...sorted];
+}
+
+// Home chord menu definition.
+export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount = 0 } = {}) {
+  const adapter = adapterFor(agentId);
+  const sess = adapter.session;
+  const hasAgent = agentId !== "shell";
+
+  return [
+    {
+      title: "Find",
+      items: [
+        {
+          key: "k",
+          label: "Skills",
+          description: skillCount ? `${skillCount} skills · search & preview` : "search & stage a skill",
+          kind: "picker",
+          pickerMode: "skills",
+        },
+        {
+          key: "t",
+          label: "Writing style",
+          description: writingStyleCount ? `${writingStyleCount} styles · writing & voice` : "pick a writing style skill",
+          kind: "picker",
+          pickerMode: "writing",
+        },
+      ],
+    },
+    {
+      title: "Plannotator",
+      items: [
+        {
+          key: "r",
+          label: "Review",
+          description: "open diff review → send feedback to agent",
+          kind: "action",
+          action: { type: "plannotator-review" },
+        },
+        {
+          key: "a",
+          label: "Annotate last",
+          description: hasAgent ? "annotate latest assistant reply → feed back" : "extract & annotate latest assistant reply",
+          kind: "action",
+          action: { type: "plannotator-last" },
+        },
+        {
+          key: "p",
+          label: "Plannotator",
+          description: "diff modes, inbox & archive",
+          kind: "group",
+          items: [
+            { key: "r", label: "Review (default)", description: "workspace default diff", kind: "action", action: { type: "plannotator-review" } },
+            { key: "u", label: "Uncommitted diff", description: "staged + unstaged changes", kind: "action", action: { type: "plannotator-review", diffType: "uncommitted" } },
+            { key: "l", label: "Last commit", description: "HEAD~1..HEAD", kind: "action", action: { type: "plannotator-review", diffType: "last-commit" } },
+            { key: "b", label: "Branch diff", description: "all changes on branch", kind: "action", action: { type: "plannotator-review", diffType: "branch" } },
+            { key: "m", label: "Since merge-base", description: "diff from base branch", kind: "action", action: { type: "plannotator-review", diffType: "merge-base" } },
+            { key: "i", label: "Open Inbox", description: "open Plannotator Inbox window", kind: "action", action: { type: "plannotator-inbox" } },
+            { key: "h", label: "Archive", description: "browse archived plan decisions", kind: "action", action: { type: "plannotator-archive" } },
+          ],
+        },
+      ],
+    },
+    {
+      title: "This turn",
+      items: [
+        {
+          key: "y",
+          label: "Copy last response",
+          description: "copy latest assistant message to clipboard",
+          kind: "action",
+          action: { type: "copy-last" },
+        },
+        {
+          key: "w",
+          label: "Save last response",
+          description: "write to ai-artifacts/chat & open in Files",
+          kind: "action",
+          action: { type: "save-last" },
+        },
+      ],
+    },
+    {
+      title: "Workflows & session",
+      items: [
+        {
+          key: "c",
+          label: "Spec",
+          description: "OpenSpec stages",
+          kind: "group",
+          items: [
+            { key: "e", label: "Explore", description: "investigate before proposing", kind: "action", action: { type: "stage", text: "/opsx-explore " } },
+            { key: "s", label: "Propose", description: "proposal + specs + tasks", kind: "action", action: { type: "stage", text: "/opsx-propose " } },
+            { key: "a", label: "Apply", description: "implement interactively", kind: "action", action: { type: "stage", text: "/opsx-apply " } },
+            { key: "r", label: "Review", description: "openspec review gate", kind: "action", action: { type: "stage", text: "/tf:openspec-review " } },
+            { key: "x", label: "Archive", description: "merge deltas & archive", kind: "action", action: { type: "stage", text: "/opsx-archive " } },
+          ],
+        },
+        {
+          key: "s",
+          label: "Session",
+          description: hasAgent ? `${AGENTS[agentId].label} commands` : "agent session commands",
+          kind: "group",
+          items: [
+            { key: "n", label: "New session", description: sess.new ?? "not mapped", disabled: !sess.new, kind: "action", action: { type: "send", text: sess.new } },
+            { key: "s", label: "Resume session", description: sess.resume ?? "not mapped", disabled: !sess.resume, kind: "action", action: { type: "send", text: sess.resume } },
+            { key: "c", label: "Compact", description: sess.compact ?? "not mapped", disabled: !sess.compact, kind: "action", action: { type: "send", text: sess.compact } },
+            { key: "q", label: "Exit agent", description: sess.quit ?? "not mapped", disabled: !sess.quit, kind: "action", action: { type: "send", text: sess.quit } },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+export function flattenSections(sections) {
+  const rows = [];
+  for (const sec of sections) {
+    rows.push({ isSection: true, title: sec.title });
+    for (const item of sec.items) rows.push({ isSection: false, ...item });
+  }
+  return rows;
+}
+
+// Parse Plannotator `--json` (or plaintext fallback) into `{ shouldSend, decision, message }`.
+export function parsePlannotatorOutput(stdout) {
+  const trimmed = String(stdout ?? "").trim();
+  if (!trimmed) return { shouldSend: false, decision: "dismissed", message: "" };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object") {
+      const decision = String(parsed.decision ?? "").toLowerCase();
+      const message = String(parsed.message ?? parsed.feedback ?? "").trim();
+      if (decision === "dismissed") return { shouldSend: false, decision: "dismissed", message: "" };
+      if (decision === "approved" && !message) return { shouldSend: false, decision: "approved", message: "" };
+      if (message) return { shouldSend: true, decision: decision || "annotated", message };
+      return { shouldSend: false, decision: decision || "dismissed", message: "" };
+    }
+  } catch {
+    // Plaintext fallback (older subcommand or non-JSON output)
+  }
+  if (/^Review session closed without feedback\.?$/i.test(trimmed)) {
+    return { shouldSend: false, decision: "dismissed", message: "" };
+  }
+  return { shouldSend: true, decision: "annotated", message: trimmed };
+}
+
+// Extract text from Claude / Pi / Codex / Cursor / OpenCode content blocks.
+function textFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (!block) continue;
+    if (typeof block === "string") parts.push(block);
+    else if ((block.type === "text" || block.type === "output_text") && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+// Extract the latest non-empty assistant response from a raw transcript tail across all 6 harnesses.
+export function extractLastAssistantText(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const lines = raw.split("\n");
+  let lastText = "";
+  let ocParts = [];
+
+  for (const line of lines) {
+    if (!line.startsWith("{")) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+
+    // OpenCode exported rows (`{ oc_type, ts, data }`)
+    if (typeof o.oc_type === "string") {
+      const d = o.data ?? {};
+      if (o.oc_type === "user") { ocParts = []; continue; }
+      if (o.oc_type === "assistant") {
+        ocParts = [];
+        const t = textFromContent(d.content);
+        if (t) { ocParts.push(t); lastText = t; }
+      } else if (o.oc_type === "part" && d.type === "text" && typeof d.text === "string" && d.text.trim()) {
+        ocParts.push(d.text.trim());
+        lastText = ocParts.join("\n").trim();
+      }
+      continue;
+    }
+
+    // Antigravity CLI (`transcript.jsonl`)
+    if (o.type === "PLANNER_RESPONSE") {
+      const t = typeof o.content === "string" ? o.content.trim() : "";
+      if (t) lastText = t;
+      continue;
+    }
+
+    // Codex (`rollout-*.jsonl`)
+    if (o.type === "event_msg" && o.payload?.type === "agent_message" && typeof o.payload.message === "string") {
+      const t = o.payload.message.trim();
+      if (t) lastText = t;
+      continue;
+    }
+    if (o.type === "response_item" && o.payload?.type === "message" && o.payload.role === "assistant") {
+      const t = textFromContent(o.payload.content);
+      if (t) lastText = t;
+      continue;
+    }
+
+    // Claude Code (`~/.claude/projects/<slug>/<id>.jsonl`)
+    if (o.type === "assistant" && o.message && !o.isSidechain && !o.isMeta) {
+      const t = textFromContent(o.message.content);
+      if (t) lastText = t;
+      continue;
+    }
+
+    // Cursor (`agent-transcripts/<id>/<id>.jsonl`)
+    if (!o.type && o.role === "assistant" && o.message) {
+      const t = textFromContent(o.message.content);
+      if (t) lastText = t;
+      continue;
+    }
+
+    // Pi (`~/.pi/agent/sessions/.../*.jsonl`)
+    if (o.type === "message" && o.message?.role === "assistant") {
+      const t = textFromContent(o.message.content);
+      if (t) lastText = t;
+    }
+  }
+
+  return lastText;
+}
+
+export const piSessionDir = (cwd, home) => `${home}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`;
+export const claudeProjectDir = (cwd, home) => `${home}/.claude/projects/${cwd.replace(/[^A-Za-z0-9-]/g, "-")}`;
+export const cursorProjectDir = (cwd, home) => `${home}/.cursor/projects/${cwd.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`;
