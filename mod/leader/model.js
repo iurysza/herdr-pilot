@@ -305,7 +305,7 @@ export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount =
         {
           key: "f",
           label: "Skills",
-          description: skillCount ? `${skillCount} skills · search & preview` : "search & stage a skill",
+          description: skillCount ? `${skillCount} skills · search & preview` : "search & insert a skill",
           kind: "picker",
           pickerMode: "skills",
         },

@@ -1007,7 +1007,7 @@ export default class Leader extends View {
           .bg(alpha(t.foreground, "08"))
           .border_1()
           .border_color(alpha(t.foreground, "10"))
-          .child(div().text_size(10.5).text_color(t.dim).child("STAGES"))
+          .child(div().text_size(10.5).text_color(t.dim).child("INSERTS"))
           .child(mono(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.accent).child(staged))),
       )
       .child(
@@ -1139,7 +1139,7 @@ export default class Leader extends View {
     const hints =
       this.mode === "picker"
         ? [
-            ["↵", "stage"],
+            ["↵", "insert"],
             ["⌘ ↵", "send"],
             ["⇧ ↵", "edit"],
             ["⌃ o", "open"],
