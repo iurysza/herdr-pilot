@@ -27,6 +27,7 @@ import {
   detectAgent,
   filterSkills,
   flattenSections,
+  layoutStrip,
 } from "./model.js";
 
 const MOD = "mods/leader";
@@ -87,6 +88,9 @@ export default class Leader extends View {
     this.menuIndex = 0;
     this.query = "";
     this.categoryId = "all";
+    this.catWidths = {};
+    this.catViewportW = 640;
+    this.catManualLeft = null;
     this.skillIndex = 0;
     this.skillScrollTop = 0;
     this.acting = false;
@@ -453,6 +457,7 @@ export default class Leader extends View {
     const idx = Math.max(0, cats.findIndex((c) => c.id === this.categoryId));
     const next = cats[(idx + delta + cats.length) % cats.length];
     this.categoryId = next.id;
+    this.catManualLeft = null;
     this.skillIndex = 0;
     this.skillScrollTop = 0;
     cx.notify();
@@ -700,46 +705,124 @@ export default class Leader extends View {
     const cats = categoriesForSkills(this.skills);
     if (cats.length <= 2) return null;
 
+    const zoom = Number(settings()?.zoom) || 1;
+    const activeIdx = Math.max(0, cats.findIndex((c) => c.id === this.categoryId));
+    const labels = cats.map((c) => shortCategory(c.label));
+    const widths = cats.map((c, i) => {
+      const measured = this.catWidths[c.id];
+      return measured > 0 ? measured : Math.ceil(20 + labels[i].length * 6.8 + String(c.count).length * 6.4);
+    });
+    const { positions, maxLeft, left: autoLeft } = layoutStrip(widths, activeIdx, this.catViewportW, 6);
+    const left = this.catManualLeft !== null ? Math.max(0, Math.min(this.catManualLeft, maxLeft)) : autoLeft;
+    const canLeft = left > 1;
+    const canRight = left < maxLeft - 1;
+    const overflows = maxLeft > 1;
+
+    const arrowBtn = (id, glyph, enabled, delta) =>
+      div()
+        .id(id)
+        .w(20)
+        .h(22)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(4)
+        .text_size(13)
+        .text_color(enabled ? t.muted : alpha(t.dim, "40"))
+        .when(enabled, (el) =>
+          el
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.cycleCategory(delta, cx)),
+        )
+        .child(glyph);
+
     return h_flex()
       .h(34)
-      .px(14)
-      .gap(6)
+      .px(10)
+      .gap(4)
       .flex_none()
       .items_center()
       .border_b(1)
       .border_color(alpha(t.foreground, "0d"))
-      .overflow_hidden()
-      .children(
-        cats.map((cat) => {
-          const active = cat.id === this.categoryId;
-          return h_flex()
-            .id(`cat-${cat.id}`)
-            .h(22)
-            .px(8)
-            .gap(4)
-            .flex_none()
-            .items_center()
-            .rounded(999)
-            .cursor_pointer()
-            .text_size(11)
-            .font_medium()
-            .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-            .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .on_click((_e, cx) => {
-              this.categoryId = cat.id;
-              this.skillIndex = 0;
-              this.skillScrollTop = 0;
+      .when(overflows, (el) => el.child(arrowBtn("cat-prev", "‹", canLeft, -1)))
+      .child(
+        div()
+          .id("cat-track")
+          .flex_1()
+          .min_w(0)
+          .h(34)
+          .relative()
+          .overflow_hidden()
+          .on_size_change((size, cx) => {
+            const w = size.width / zoom;
+            if (w > 0 && Math.abs(w - this.catViewportW) > 0.5) {
+              this.catViewportW = w;
               cx.notify();
-            })
-            .child(shortCategory(cat.label))
-            .child(
-              div()
-                .text_size(10)
-                .text_color(active ? alpha(t.solid_foreground, "b8") : t.dim)
-                .child(String(cat.count)),
-            );
-        }),
-      );
+            }
+          })
+          .on_scroll_wheel((e, cx) => {
+            if (maxLeft <= 0) return;
+            cx.stop_propagation();
+            const delta = Math.abs(e.delta.x) > Math.abs(e.delta.y) ? -e.delta.x : -e.delta.y;
+            const next = Math.max(0, Math.min(left + delta / zoom, maxLeft));
+            if (Math.abs(next - left) > 0.5) {
+              this.catManualLeft = next;
+              cx.notify();
+            }
+          })
+          .children(
+            cats.map((cat, i) => {
+              const active = cat.id === this.categoryId;
+              const pos = positions[i];
+              return h_flex()
+                .id(`cat-${cat.id}`)
+                .absolute()
+                .left(Math.round(pos.x - left))
+                .top(6)
+                .h(22)
+                .px(8)
+                .gap(4)
+                .flex_none()
+                .items_center()
+                .whitespace_nowrap()
+                .rounded(999)
+                .cursor_pointer()
+                .text_size(11)
+                .font_medium()
+                .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+                .when(!active, (el) =>
+                  el
+                    .bg(alpha(t.foreground, "0a"))
+                    .text_color(t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground)),
+                )
+                .on_size_change((size, cx) => {
+                  const w = size.width / zoom;
+                  if (w > 0 && Math.abs(w - (this.catWidths[cat.id] ?? 0)) > 0.5) {
+                    this.catWidths[cat.id] = w;
+                    cx.notify();
+                  }
+                })
+                .on_click((_e, cx) => {
+                  this.categoryId = cat.id;
+                  this.catManualLeft = null;
+                  this.skillIndex = 0;
+                  this.skillScrollTop = 0;
+                  cx.notify();
+                })
+                .child(labels[i])
+                .child(
+                  div()
+                    .text_size(10)
+                    .text_color(active ? alpha(t.solid_foreground, "b8") : t.dim)
+                    .child(String(cat.count)),
+                );
+            }),
+          ),
+      )
+      .when(overflows, (el) => el.child(arrowBtn("cat-next", "›", canRight, 1)));
   }
 
   renderSkillList(t, list) {

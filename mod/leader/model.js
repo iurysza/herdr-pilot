@@ -272,6 +272,26 @@ export function categoriesForSkills(skills) {
   return [{ id: "all", label: "All", order: -1, count: skills.length }, ...sorted];
 }
 
+// Compute horizontal pill positions and the scroll offset that keeps the active pill centered and visible.
+export function layoutStrip(widths, activeIndex, viewportW, gap = 6) {
+  const positions = [];
+  let x = 0;
+  for (let i = 0; i < widths.length; i++) {
+    const w = Math.max(0, Number(widths[i]) || 0);
+    positions.push({ x, w });
+    x += w + gap;
+  }
+  const totalW = widths.length ? x - gap : 0;
+  const maxLeft = Math.max(0, totalW - viewportW);
+  if (activeIndex < 0 || activeIndex >= positions.length || maxLeft === 0) {
+    return { positions, totalW, maxLeft, left: 0 };
+  }
+  const active = positions[activeIndex];
+  const ideal = active.x + active.w / 2 - viewportW / 2;
+  const left = Math.max(0, Math.min(ideal, maxLeft));
+  return { positions, totalW, maxLeft, left };
+}
+
 // Home chord menu definition.
 export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount = 0 } = {}) {
   const adapter = adapterFor(agentId);

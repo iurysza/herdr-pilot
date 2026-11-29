@@ -82,6 +82,23 @@ async function main() {
     );
   });
 
+  test("layoutStrip centers active category pill and clamps at both ends", () => {
+    // 6 pills of 100px each, 10px gap => totalW = 650, viewport = 300 => maxLeft = 350
+    const widths = [100, 100, 100, 100, 100, 100];
+    // First item clamps to 0
+    assert.equal(model.layoutStrip(widths, 0, 300, 10).left, 0);
+    // Middle item (index 2: x=220, center=270) => ideal = 270 - 150 = 120
+    const mid = model.layoutStrip(widths, 2, 300, 10);
+    assert.equal(mid.left, 120);
+    assert.ok(mid.positions[2].x - mid.left >= 0 && mid.positions[2].x + mid.positions[2].w - mid.left <= 300);
+    // Last item (index 5: x=550, right=650) clamps to maxLeft=350 so full pill stays visible
+    const last = model.layoutStrip(widths, 5, 300, 10);
+    assert.equal(last.left, 350);
+    assert.equal(last.positions[5].x + last.positions[5].w - last.left, 300);
+    // Fits within viewport => no scroll
+    assert.equal(model.layoutStrip([80, 80], 1, 300, 10).left, 0);
+  });
+
   test("parsePlannotatorOutput respects dismissed, bare approved, annotated, and approval-with-notes", () => {
     assert.deepEqual(model.parsePlannotatorOutput(""), { shouldSend: false, decision: "dismissed", message: "" });
     assert.deepEqual(
