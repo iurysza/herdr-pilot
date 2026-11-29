@@ -16,13 +16,15 @@ Detects the focused terminal automatically and adapts skill directories, skill s
 
 ## Shortcut & chords (`Cmd+Shift+K`)
 
+Use Vim keys (`h`/`j`/`k`/`l`) or arrows to navigate menus (`h` back/close, `l` enter/run), or press a chord letter directly:
+
 | Key | Action |
 | --- | --- |
-| `k` | **Skills** — split-pane fuzzy picker with category chips, live `SKILL.md` preview, `Enter` stages, `Cmd+Enter` sends, `Shift+Enter` opens in Herdr Files |
+| `f` | **Skills** — split-pane fuzzy picker with auto-centering category bar, live `SKILL.md` preview, `Enter` stages, `Cmd+Enter` sends, `Shift+Enter` / `Cmd+E` opens in `$EDITOR` as a Herdr floating overlay, `Cmd+O` opens in Herdr Files |
 | `t` | **Writing style** — skill picker pre-filtered to `writing-style` |
 | `r` | **Plannotator Review** — opens browser diff review for the focused workspace and sends returned feedback straight back to the agent |
 | `a` | **Plannotator Annotate last** — extracts the latest assistant message from any of the 6 harnesses, opens `plannotator annotate-last --stdin`, and sends annotations back to the agent |
-| `p` | **Plannotator…** — diff modes (`u` uncommitted, `l` last commit, `b` branch, `m` merge-base), `i` Inbox, `h` Archive |
+| `p` | **Plannotator…** — diff modes (`u` uncommitted, `c` last commit, `b` branch, `m` merge-base), `i` Inbox, `a` Archive |
 | `y` | **Copy last response** — copies latest assistant reply to clipboard |
 | `w` | **Save last response** — writes latest assistant reply to `ai-artifacts/chat/` and opens it in Files |
 | `c` | **Spec…** — stages OpenSpec workflow commands (`e`/`s`/`a`/`r`/`x`) |

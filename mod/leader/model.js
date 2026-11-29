@@ -303,7 +303,7 @@ export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount =
       title: "Find",
       items: [
         {
-          key: "k",
+          key: "f",
           label: "Skills",
           description: skillCount ? `${skillCount} skills · search & preview` : "search & stage a skill",
           kind: "picker",
@@ -343,11 +343,11 @@ export function buildHomeSections(agentId, { skillCount = 0, writingStyleCount =
           items: [
             { key: "r", label: "Review (default)", description: "workspace default diff", kind: "action", action: { type: "plannotator-review" } },
             { key: "u", label: "Uncommitted diff", description: "staged + unstaged changes", kind: "action", action: { type: "plannotator-review", diffType: "uncommitted" } },
-            { key: "l", label: "Last commit", description: "HEAD~1..HEAD", kind: "action", action: { type: "plannotator-review", diffType: "last-commit" } },
+            { key: "c", label: "Last commit", description: "HEAD~1..HEAD", kind: "action", action: { type: "plannotator-review", diffType: "last-commit" } },
             { key: "b", label: "Branch diff", description: "all changes on branch", kind: "action", action: { type: "plannotator-review", diffType: "branch" } },
             { key: "m", label: "Since merge-base", description: "diff from base branch", kind: "action", action: { type: "plannotator-review", diffType: "merge-base" } },
             { key: "i", label: "Open Inbox", description: "open Plannotator Inbox window", kind: "action", action: { type: "plannotator-inbox" } },
-            { key: "h", label: "Archive", description: "browse archived plan decisions", kind: "action", action: { type: "plannotator-archive" } },
+            { key: "a", label: "Archive", description: "browse archived plan decisions", kind: "action", action: { type: "plannotator-archive" } },
           ],
         },
       ],
@@ -524,3 +524,29 @@ export function extractLastAssistantText(raw) {
 export const piSessionDir = (cwd, home) => `${home}/.pi/agent/sessions/--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`;
 export const claudeProjectDir = (cwd, home) => `${home}/.claude/projects/${cwd.replace(/[^A-Za-z0-9-]/g, "-")}`;
 export const cursorProjectDir = (cwd, home) => `${home}/.cursor/projects/${cwd.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`;
+
+// Split an $EDITOR / $VISUAL string into argv tokens (respects single/double quotes).
+export function parseEditorCommand(spec) {
+  if (typeof spec !== "string" || !spec.trim()) return [];
+  const tokens = [];
+  let cur = "", quote = null;
+  for (let i = 0; i < spec.length; i++) {
+    const ch = spec[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && i + 1 < spec.length) cur += spec[++i];
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { tokens.push(cur); cur = ""; }
+    } else if (ch === "\\" && i + 1 < spec.length) {
+      cur += spec[++i];
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+

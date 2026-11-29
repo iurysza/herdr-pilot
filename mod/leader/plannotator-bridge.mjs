@@ -4,9 +4,10 @@
 // and pipes returned annotations/feedback directly into the target terminal via `hc send`.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { AGENTS, parsePlannotatorOutput } from "./model.js";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { AGENTS, parseEditorCommand, parsePlannotatorOutput } from "./model.js";
 import { readLastAssistantFromSession, resolveTerminalSession } from "./session-extract.mjs";
 
 const LOG = "/tmp/herdr-leader.log";
@@ -147,6 +148,81 @@ function runSaveLast(args) {
   process.stdout.write(JSON.stringify({ ok: true, agent: session.agent, path: filePath, chars: text.length }));
 }
 
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function resolveEditorArgv() {
+  let raw = (process.env.EDITOR || process.env.VISUAL || "").trim();
+  if (!raw) {
+    const probe = spawnSync("zsh", ["-lc", 'printf %s "${EDITOR:-${VISUAL:-}}"'], { encoding: "utf8", timeout: 2000 });
+    if (probe.status === 0 && probe.stdout.trim()) raw = probe.stdout.trim();
+  }
+  const parsed = parseEditorCommand(raw);
+  if (parsed.length > 0) return parsed;
+  const whichNvim = spawnSync("sh", ["-c", "command -v nvim"], { encoding: "utf8" });
+  if (whichNvim.status === 0 && whichNvim.stdout.trim()) return [whichNvim.stdout.trim()];
+  return ["vi"];
+}
+
+function runEditFile(args) {
+  const filePath = args.path || "";
+  if (!filePath || !existsSync(filePath)) {
+    const msg = `File not found: ${filePath || "(empty)"}`;
+    log(`edit-file: ${msg}`);
+    notifyMac("Herdr Leader", msg);
+    process.exit(1);
+  }
+  const editorArgv = resolveEditorArgv();
+  const slug = String(args.name || basename(dirname(filePath)) || "skill")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 20);
+  const termName = `skill-${slug || "edit"}-${randomBytes(2).toString("hex")}`.slice(0, 32);
+  const env = { ...process.env };
+  if (args.parent) env.HC_TERMINAL_ID = args.parent;
+
+  const started = spawnSync(
+    "hc",
+    ["run", "--bg", "--json", "--no-notify", "--rm", "--cwd", dirname(filePath), "--name", termName, "--", ...editorArgv, filePath],
+    { encoding: "utf8", env },
+  );
+  if (started.status !== 0 || !started.stdout.trim()) {
+    const msg = (started.stderr || "hc run failed").trim();
+    log(`edit-file hc run failed: ${msg}`);
+    notifyMac("Open Skill in Editor", msg);
+    process.exit(1);
+  }
+  let terminal = "";
+  try {
+    terminal = JSON.parse(started.stdout).address || "";
+  } catch { /* handled below */ }
+  if (!terminal) {
+    log(`edit-file: missing terminal address in ${started.stdout.trim()}`);
+    process.exit(1);
+  }
+
+  // Wait briefly for Herdr App to register the new terminal, then open it as a floating peek overlay.
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const peek = spawnSync("herdr-app", ["do", "terminal.peek", "--terminal", terminal], { encoding: "utf8", env });
+    if (peek.status === 0) {
+      log(`edit-file peek ok: ${terminal} (${editorArgv.join(" ")} ${filePath})`);
+      return;
+    }
+    const combined = `${peek.stdout || ""}\n${peek.stderr || ""}`;
+    if (!/no running terminal/i.test(combined) || Date.now() >= deadline) {
+      log(`edit-file peek failed (${terminal}): ${combined.trim()}`);
+      spawnSync("hc", ["kill", terminal], { stdio: "ignore", env });
+      spawnSync("hc", ["rm", terminal], { stdio: "ignore", env });
+      notifyMac("Open Skill in Editor", "Herdr could not open the editor overlay.");
+      process.exit(1);
+    }
+    sleepMs(100);
+  }
+}
+
 const args = parseArgs(process.argv.slice(2));
 const cmd = args._[0];
 
@@ -155,10 +231,11 @@ try {
   else if (cmd === "annotate-last") runAnnotateLast(args);
   else if (cmd === "copy-last") runCopyLast(args);
   else if (cmd === "save-last") runSaveLast(args);
+  else if (cmd === "edit-file") runEditFile(args);
   else if (cmd === "inbox") spawnSync("plannotator", ["inbox", "--open"], { stdio: "ignore" });
   else if (cmd === "archive") spawnSync("plannotator", ["archive"], { stdio: "ignore" });
   else {
-    process.stderr.write("Usage: plannotator-bridge.mjs <review|annotate-last|copy-last|save-last|inbox|archive>\n");
+    process.stderr.write("Usage: plannotator-bridge.mjs <review|annotate-last|copy-last|save-last|edit-file|inbox|archive>\n");
     process.exit(2);
   }
 } catch (err) {

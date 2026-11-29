@@ -191,6 +191,28 @@ async function main() {
     }
   });
 
+  test("buildHomeSections reserves h/j/k/l for Vim nav and has unique sibling keys", () => {
+    const reserved = new Set(["h", "j", "k", "l"]);
+    const checkItems = (items, path) => {
+      const seen = new Set();
+      for (const item of items) {
+        assert.ok(!reserved.has(item.key), `${path}: key '${item.key}' collides with Vim hjkl`);
+        assert.ok(!seen.has(item.key), `${path}: duplicate key '${item.key}'`);
+        seen.add(item.key);
+        if (item.kind === "group") checkItems(item.items, `${path}/${item.label}`);
+      }
+    };
+    const rootItems = model.buildHomeSections("pi").flatMap((s) => s.items);
+    checkItems(rootItems, "root");
+  });
+
+  test("parseEditorCommand splits flags and quoted paths", () => {
+    assert.deepEqual(model.parseEditorCommand("/opt/homebrew/bin/nvim"), ["/opt/homebrew/bin/nvim"]);
+    assert.deepEqual(model.parseEditorCommand("nvim -u NONE"), ["nvim", "-u", "NONE"]);
+    assert.deepEqual(model.parseEditorCommand('"/Applications/My Editor/bin" --wait'), ["/Applications/My Editor/bin", "--wait"]);
+    assert.deepEqual(model.parseEditorCommand(""), []);
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

@@ -318,6 +318,13 @@ export default class Leader extends View {
     run(`t3-files.open:${absPath}`);
   }
 
+  openInEditor(skill) {
+    if (!skill?.path) return;
+    const extra = ["--path", skill.path, "--name", skill.name];
+    if (this.target.terminal) extra.push("--parent", this.target.terminal);
+    this.launchDetachedBridge("edit-file", extra);
+  }
+
   runCopyOrSaveLast(kind, cx) {
     if (!this.target.terminal) {
       notify({ title: "No focused terminal", body: "Focus an agent terminal first.", level: "warning" });
@@ -467,7 +474,11 @@ export default class Leader extends View {
     const list = this.filteredSkills();
     const skill = list[this.skillIndex];
     if (!skill) return;
-    if (how === "open") {
+    if (how === "edit") {
+      this.openInEditor(skill);
+      return;
+    }
+    if (how === "files") {
       this.openInFiles(skill.path);
       return;
     }
@@ -481,28 +492,29 @@ export default class Leader extends View {
 
   handleMenuKey(e, cx) {
     const rows = this.currentMenuRows();
-    if (e.key === "escape" || e.key === "backspace" || e.key === "left" || (e.key === "h" && e.modifiers.control)) {
+    const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
+    if (e.key === "escape" || e.key === "backspace" || e.key === "left" || (plain && e.key === "h") || (e.key === "h" && e.modifiers.control)) {
       cx.stop_propagation();
       this.goBack(cx);
       return;
     }
-    if (e.key === "down" || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+    if (e.key === "down" || (plain && e.key === "j") || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
       cx.stop_propagation();
       this.moveMenu(1, cx);
       return;
     }
-    if (e.key === "up" || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+    if (e.key === "up" || (plain && e.key === "k") || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
       cx.stop_propagation();
       this.moveMenu(-1, cx);
       return;
     }
-    if (e.key === "enter" || e.key === "right" || (e.modifiers.control && e.key === "l")) {
+    if (e.key === "enter" || e.key === "right" || (plain && e.key === "l") || (e.modifiers.control && e.key === "l")) {
       cx.stop_propagation();
       const idx = this.clampMenuIndex(rows);
       if (idx >= 0) this.activateMenuItem(rows[idx], cx);
       return;
     }
-    // Single-letter chord jump (no modifiers).
+    // Single-letter chord jump (no modifiers; h/j/k/l reserved for Vim navigation above).
     if (!e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && e.key_char && /^[a-zA-Z]$/.test(e.key_char)) {
       const ch = e.key_char.toLowerCase();
       const hit = rows.find((r) => !r.isSection && !r.disabled && r.key === ch);
@@ -539,9 +551,14 @@ export default class Leader extends View {
       this.cycleCategory(e.modifiers.shift ? -1 : 1, cx);
       return;
     }
-    if (e.key === "enter" && e.modifiers.shift) {
+    if ((e.key === "enter" && e.modifiers.shift) || (e.key === "e" && e.modifiers.platform)) {
       cx.stop_propagation();
-      this.pickCurrentSkill("open", cx);
+      this.pickCurrentSkill("edit", cx);
+      return;
+    }
+    if (e.key === "o" && e.modifiers.platform) {
+      cx.stop_propagation();
+      this.pickCurrentSkill("files", cx);
       return;
     }
     if (e.key === "enter" && (e.modifiers.platform || e.modifiers.control)) {
@@ -1029,25 +1046,50 @@ export default class Leader extends View {
           .pt(2)
           .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath)))
           .child(
-            div()
-              .id("open-skill-btn")
-              .px(7)
-              .py(3)
+            h_flex()
+              .gap(6)
               .flex_none()
-              .rounded(5)
-              .bg(t.raised)
-              .border_1()
-              .border_color(t.input)
-              .cursor_pointer()
-              .text_size(11)
-              .font_medium()
-              .text_color(t.foreground)
-              .hover((s) => s.opacity(0.85))
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.openInFiles(skill.path);
-              })
-              .child("Open in Files"),
+              .items_center()
+              .child(
+                div()
+                  .id("edit-skill-btn")
+                  .px(7)
+                  .py(3)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.solid)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.openInEditor(skill);
+                  })
+                  .child("Edit"),
+              )
+              .child(
+                div()
+                  .id("open-skill-btn")
+                  .px(7)
+                  .py(3)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.input)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .hover((s) => s.opacity(0.85))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.openInFiles(skill.path);
+                  })
+                  .child("Files"),
+              ),
           ),
       );
   }
@@ -1099,13 +1141,14 @@ export default class Leader extends View {
         ? [
             ["↵", "stage"],
             ["⌘ ↵", "send"],
-            ["⇧ ↵", "open file"],
+            ["⇧ ↵", "edit"],
+            ["⌘ o", "files"],
             ...(this.pickerMode === "skills" ? [["tab", "category"]] : []),
             ["esc", "back"],
           ]
         : [
+            ["hjkl", "nav"],
             ["a-z", "jump"],
-            ["↑ ↓", "move"],
             ["↵", "select"],
             ["esc", this.groupStack.length ? "back" : "close"],
           ];
