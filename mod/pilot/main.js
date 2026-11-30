@@ -1,6 +1,6 @@
 // Pilot: fast harness-agnostic chord palette, categorized skill picker, session search, and Plannotator launcher.
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
-import { Background, View, div, image, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, ScrollHandle, TextView } from "gpui-base";
 import {
   theme,
@@ -92,6 +92,18 @@ function alpha(color, share) {
   const hex = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
   const own = hex.length === 8 ? parseInt(hex.slice(6), 16) : 255;
   return `#${hex.slice(0, 6)}${Math.round((own * parseInt(share, 16)) / 255).toString(16).padStart(2, "0")}`;
+}
+
+function renderEdgeFade(bgColor, side) {
+  // GPUI's `.bg()` accepts hex Color strings (not Background objects), so build a smooth 28px eased scrim from 7x4px stops.
+  const stops = ["f8", "dc", "b4", "88", "58", "2c", "10"];
+  const ordered = side === "left" ? stops : [...stops].reverse();
+  const el = h_flex().absolute().top(0).bottom(0).w(28);
+  if (side === "left") el.left(0);
+  else el.right(0);
+  return el.children(
+    ordered.map((share) => div().w(4).h_full().flex_none().bg(alpha(bgColor, share))),
+  );
 }
 
 const keycap = (t, label, active = false) =>
@@ -1431,28 +1443,8 @@ export default class Pilot extends View {
                 );
             }),
           )
-          .when(canLeft, (el) =>
-            el.child(
-              div()
-                .absolute()
-                .left(0)
-                .top(0)
-                .bottom(0)
-                .w(28)
-                .bg(Background.linear_gradient(90, t.popover, alpha(t.popover, "00"))),
-            ),
-          )
-          .when(canRight, (el) =>
-            el.child(
-              div()
-                .absolute()
-                .right(0)
-                .top(0)
-                .bottom(0)
-                .w(28)
-                .bg(Background.linear_gradient(270, t.popover, alpha(t.popover, "00"))),
-            ),
-          ),
+          .when(canLeft, (el) => el.child(renderEdgeFade(t.popover, "left")))
+          .when(canRight, (el) => el.child(renderEdgeFade(t.popover, "right"))),
       )
       .when(overflows, (el) => el.child(arrowBtn("cat-next", "›", canRight, 1)));
   }
