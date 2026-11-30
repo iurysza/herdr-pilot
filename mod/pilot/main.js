@@ -615,8 +615,12 @@ export default class Pilot extends View {
     cx.notify();
   }
 
+  detailScrollCount() {
+    return this.detailBlocks.length + (this.detailSkill?.description ? 1 : 0);
+  }
+
   scrollDetail(delta, cx) {
-    const count = this.detailBlocks.length;
+    const count = this.detailScrollCount();
     if (count <= 0) return;
     const next = Math.max(0, Math.min(count - 1, this.detailCursor + delta));
     this.detailCursor = next;
@@ -930,12 +934,12 @@ export default class Pilot extends View {
     }
     if (e.key === "home" || (plain && e.key === "g")) {
       cx.stop_propagation();
-      this.scrollDetail(-this.detailBlocks.length, cx);
+      this.scrollDetail(-this.detailScrollCount(), cx);
       return;
     }
     if (e.key === "end" || (e.modifiers.shift && e.key === "g")) {
       cx.stop_propagation();
-      this.scrollDetail(this.detailBlocks.length, cx);
+      this.scrollDetail(this.detailScrollCount(), cx);
       return;
     }
     if ((plain && e.key === "e") || (e.key === "enter" && e.modifiers.shift)) {
@@ -1706,186 +1710,191 @@ export default class Pilot extends View {
       .gap(10)
       .overflow_hidden()
       .child(
-        v_flex()
+        h_flex()
           .flex_none()
-          .gap(6)
+          .gap(8)
+          .items_center()
+          .justify_between()
+          .min_w(0)
           .child(
             h_flex()
-              .gap(8)
+              .gap(6)
               .items_center()
-              .justify_between()
               .min_w(0)
               .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
+                div()
                   .min_w(0)
-                  .child(
-                    div()
-                      .min_w(0)
-                      .truncate()
-                      .text_size(15.5)
-                      .font_semibold()
-                      .text_color(t.foreground)
-                      .child(skill.name),
-                  )
-                  .when(skill.scope === "project", (el) =>
-                    el.child(
-                      div()
-                        .px(5)
-                        .py(1)
-                        .flex_none()
-                        .rounded(4)
-                        .bg(alpha(t.accent, "20"))
-                        .text_size(9.5)
-                        .font_semibold()
-                        .text_color(t.accent)
-                        .child("local"),
-                    ),
-                  ),
+                  .truncate()
+                  .text_size(15.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(skill.name),
               )
-              .when(Boolean(skill.categoryLabel), (el) =>
+              .when(skill.scope === "project", (el) =>
                 el.child(
                   div()
+                    .px(5)
+                    .py(1)
                     .flex_none()
-                    .text_size(10.5)
-                    .text_color(t.dim)
-                    .child(skill.categoryLabel),
+                    .rounded(4)
+                    .bg(alpha(t.accent, "20"))
+                    .text_size(9.5)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child("local"),
                 ),
               ),
           )
-          .when(Boolean(skill.description), (el) =>
+          .when(Boolean(skill.categoryLabel), (el) =>
             el.child(
               div()
-                .text_size(12.5)
-                .line_height("18px")
-                .text_color(t.muted)
-                .child(skill.description),
+                .flex_none()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child(skill.categoryLabel),
             ),
           ),
       )
       .child(
         v_flex()
-          .flex_none()
-          .p(12)
+          .id(`skill-inspector-scroll-${skill.name}`)
+          .flex_1()
+          .min_h(0)
           .gap(10)
-          .rounded(10)
-          .bg(alpha(t.foreground, "04"))
-          .border_1()
-          .border_color(alpha(t.foreground, "0e"))
+          .pr(2)
+          .overflow_y_scrollbar()
+          .when(Boolean(skill.description), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(12.5)
+                .line_height("18px")
+                .text_color(t.muted)
+                .child(skill.description),
+            ),
+          )
           .child(
-            h_flex()
-              .gap(12)
+            v_flex()
+              .flex_none()
+              .p(12)
+              .gap(10)
+              .rounded(10)
+              .bg(alpha(t.foreground, "04"))
+              .border_1()
+              .border_color(alpha(t.foreground, "0e"))
               .child(
-                v_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(3)
-                  .child(div().text_size(10).text_color(t.dim).child("Invocation"))
+                h_flex()
+                  .gap(12)
                   .child(
-                    h_flex()
+                    v_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .gap(3)
+                      .child(div().text_size(10).text_color(t.dim).child("Invocation"))
                       .child(
-                        div()
-                          .px(6)
-                          .py(1)
-                          .flex_none()
-                          .rounded(4)
-                          .bg(skill.userOnly ? alpha(t.accent, "1c") : alpha(t.foreground, "0c"))
-                          .text_size(10.5)
-                          .font_medium()
-                          .text_color(skill.userOnly ? t.accent : t.foreground)
-                          .child(skill.userOnly ? "User only" : "Agent + user"),
+                        h_flex()
+                          .child(
+                            div()
+                              .px(6)
+                              .py(1)
+                              .flex_none()
+                              .rounded(4)
+                              .bg(skill.userOnly ? alpha(t.accent, "1c") : alpha(t.foreground, "0c"))
+                              .text_size(10.5)
+                              .font_medium()
+                              .text_color(skill.userOnly ? t.accent : t.foreground)
+                              .child(skill.userOnly ? "User only" : "Agent + user"),
+                          ),
                       ),
+                  )
+                  .child(
+                    this.renderStatCell(
+                      t,
+                      "Last used",
+                      this.formatLastUsed(activeLastTs),
+                      lastUsedSub,
+                      activeLastTs > 0 ? t.foreground : t.dim,
+                    ),
                   ),
               )
               .child(
-                this.renderStatCell(
-                  t,
-                  "Last used",
-                  this.formatLastUsed(activeLastTs),
-                  lastUsedSub,
-                  activeLastTs > 0 ? t.foreground : t.dim,
-                ),
-              ),
-          )
-          .child(
-            h_flex()
-              .gap(12)
-              .child(
-                this.renderStatCell(
-                  t,
-                  isRealHarness ? `Uses in ${harnessLabel}` : "Uses",
-                  `${usage.harnessCount}×`,
-                  isRealHarness && usage.total > usage.harnessCount ? `of ${usage.total}× total` : "",
-                  usage.harnessCount > 0 ? t.foreground : t.dim,
-                ),
+                h_flex()
+                  .gap(12)
+                  .child(
+                    this.renderStatCell(
+                      t,
+                      isRealHarness ? `Uses in ${harnessLabel}` : "Uses",
+                      `${usage.harnessCount}×`,
+                      isRealHarness && usage.total > usage.harnessCount ? `of ${usage.total}× total` : "",
+                      usage.harnessCount > 0 ? t.foreground : t.dim,
+                    ),
+                  )
+                  .child(
+                    this.renderStatCell(
+                      t,
+                      "Total uses",
+                      `${usage.total}×`,
+                      usage.breakdown.length > 1 ? `across ${usage.breakdown.length} harnesses` : "",
+                      usage.total > 0 ? t.foreground : t.dim,
+                    ),
+                  ),
               )
-              .child(
-                this.renderStatCell(
-                  t,
-                  "Total uses",
-                  `${usage.total}×`,
-                  usage.breakdown.length > 1 ? `across ${usage.breakdown.length} harnesses` : "",
-                  usage.total > 0 ? t.foreground : t.dim,
-                ),
-              ),
-          )
-          .child(
-            h_flex()
-              .gap(12)
-              .child(
-                this.renderStatCell(
-                  t,
-                  "User invocations",
-                  `${usage.userTotal}×`,
-                  userSub,
-                  usage.userTotal > 0 ? t.foreground : t.dim,
-                ),
-              )
-              .child(
-                this.renderStatCell(
-                  t,
-                  "Agent invocations",
-                  `${usage.agentTotal}×`,
-                  agentSub,
-                  usage.agentTotal > 0 ? t.foreground : t.dim,
-                ),
-              ),
-          )
-          .when(usage.breakdown.length > 0, (el) =>
-            el
-              .child(div().h(1).w_full().bg(alpha(t.foreground, "0c")))
               .child(
                 h_flex()
-                  .gap(10)
-                  .items_center()
-                  .children(
-                    usage.breakdown.slice(0, 5).map((b) =>
-                      h_flex()
-                        .gap(4)
-                        .items_center()
-                        .flex_none()
-                        .child(renderHarnessMark(null, b.id, 12, b.id === this.target.agent ? t.foreground : t.muted))
-                        .child(
-                          div()
-                            .text_size(11)
-                            .text_color(b.id === this.target.agent ? t.foreground : t.muted)
-                            .child(`${b.label}`),
-                        )
-                        .child(
-                          mono(
-                            div()
-                              .text_size(10.5)
-                              .text_color(t.dim)
-                              .child(`${b.count}×`),
-                          ),
-                        ),
+                  .gap(12)
+                  .child(
+                    this.renderStatCell(
+                      t,
+                      "User invocations",
+                      `${usage.userTotal}×`,
+                      userSub,
+                      usage.userTotal > 0 ? t.foreground : t.dim,
                     ),
+                  )
+                  .child(
+                    this.renderStatCell(
+                      t,
+                      "Agent invocations",
+                      `${usage.agentTotal}×`,
+                      agentSub,
+                      usage.agentTotal > 0 ? t.foreground : t.dim,
+                    ),
+                  ),
+              )
+              .when(usage.breakdown.length > 0, (el) =>
+                el
+                  .child(div().h(1).w_full().bg(alpha(t.foreground, "0c")))
+                  .child(
+                    h_flex()
+                      .gap(10)
+                      .items_center()
+                      .children(
+                        usage.breakdown.slice(0, 5).map((b) =>
+                          h_flex()
+                            .gap(4)
+                            .items_center()
+                            .flex_none()
+                            .child(renderHarnessMark(null, b.id, 12, b.id === this.target.agent ? t.foreground : t.muted))
+                            .child(
+                              div()
+                                .text_size(11)
+                                .text_color(b.id === this.target.agent ? t.foreground : t.muted)
+                                .child(`${b.label}`),
+                            )
+                            .child(
+                              mono(
+                                div()
+                                  .text_size(10.5)
+                                  .text_color(t.dim)
+                                  .child(`${b.count}×`),
+                              ),
+                            ),
+                        ),
+                      ),
                   ),
               ),
           ),
       )
-      .child(div().flex_1().min_h(0))
       .child(
         h_flex()
           .flex_none()
@@ -1988,9 +1997,9 @@ export default class Pilot extends View {
         h_flex()
           .flex_none()
           .px(18)
-          .py(12)
+          .py(10)
           .gap(12)
-          .items_start()
+          .items_center()
           .justify_between()
           .border_b(1)
           .border_color(alpha(t.foreground, "10"))
@@ -2028,23 +2037,13 @@ export default class Pilot extends View {
                     ),
                   ),
               )
-              .child(this.renderSkillMetaRow(t, skill, true))
-              .when(Boolean(skill.description), (el) =>
-                el.child(
-                  div()
-                    .text_size(12.5)
-                    .line_height("18px")
-                    .text_color(t.muted)
-                    .child(skill.description),
-                ),
-              ),
+              .child(this.renderSkillMetaRow(t, skill, true)),
           )
           .child(
             h_flex()
               .gap(6)
               .flex_none()
               .items_center()
-              .pt(1)
               .child(
                 div()
                   .id("detail-insert-btn")
@@ -2118,12 +2117,32 @@ export default class Pilot extends View {
           .track_scroll(this.detailScroll)
           .px(18)
           .py(14)
-          .gap(10)
+          .gap(12)
+          .when(Boolean(skill.description), (el) =>
+            el.child(
+              v_flex()
+                .id(`skill-detail-desc-${skill.name}-${this.detailRev}`)
+                .flex_none()
+                .w_full()
+                .min_w(0)
+                .pb(12)
+                .border_b(1)
+                .border_color(alpha(t.foreground, "10"))
+                .child(
+                  div()
+                    .w_full()
+                    .text_size(13)
+                    .line_height("20px")
+                    .text_color(t.muted)
+                    .child(skill.description),
+                ),
+            ),
+          )
           .when(this.detailLoading && !blocks.length, (el) =>
-            el.child(div().text_size(12.5).text_color(t.dim).child("Loading skill…")),
+            el.child(div().flex_none().text_size(12.5).text_color(t.dim).child("Loading skill…")),
           )
           .when(!this.detailLoading && !blocks.length, (el) =>
-            el.child(div().text_size(12.5).text_color(t.dim).child("No content in SKILL.md.")),
+            el.child(div().flex_none().text_size(12.5).text_color(t.dim).child("No content in SKILL.md.")),
           )
           .when(blocks.length > 0, (el) =>
             el.children(
