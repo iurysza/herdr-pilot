@@ -37,7 +37,6 @@ import {
   sameCwd,
   splitHighlightSegments,
   splitMarkdownBlocks,
-  stripLeadingTitle,
 } from "./model.js";
 
 const MOD = "mods/pilot";
@@ -150,6 +149,7 @@ export default class Pilot extends View {
     this.detailBlocks = [];
     this.detailLoading = false;
     this.detailCursor = 0;
+    this.detailRev = 0;
     this.skillBodyCache = new Map();
     this.sessions = [];
     this.loadingSessions = false;
@@ -509,42 +509,50 @@ export default class Pilot extends View {
     this.mode = "skill-detail";
     this.detailSkill = skill;
     this.detailCursor = 0;
+    this.detailRev++;
     const cached = this.skillBodyCache.get(skill.path);
     if (cached) {
       this.detailBody = cached.body;
       this.detailBlocks = cached.blocks;
       this.detailLoading = false;
+      this.detailScroll.scroll_to_item(0);
       this.detailFocus.focus();
       cx.notify();
       return;
     }
-    this.detailBody = skill.preview || "";
-    this.detailBlocks = splitMarkdownBlocks(this.detailBody);
+    this.detailBody = "";
+    this.detailBlocks = [];
     this.detailLoading = true;
     this.detailFocus.focus();
     cx.notify();
 
     const targetPath = skill.path;
-    const targetName = skill.name;
+    const rev = this.detailRev;
     cx.spawn(async (cx) => {
+      let raw = null;
       try {
-        const raw = await readTextFile(targetPath);
-        if (typeof raw === "string") {
-          const fm = parseSkillFrontmatter(raw);
-          const body = stripLeadingTitle(fm.body, targetName);
-          const blocks = splitMarkdownBlocks(body);
-          this.skillBodyCache.set(targetPath, { body, blocks });
-          if (this.mode === "skill-detail" && this.detailSkill?.path === targetPath) {
-            this.detailBody = body;
-            this.detailBlocks = blocks;
-            this.detailLoading = false;
-            cx.notify();
-          }
-          return;
-        }
-      } catch { /* fall back to preview */ }
-      if (this.mode === "skill-detail" && this.detailSkill?.path === targetPath) {
+        const res = await readTextFile(targetPath);
+        if (typeof res === "string") raw = res;
+      } catch { /* fall through to cat */ }
+      if (raw === null) {
+        try {
+          const r = await exec("cat", [targetPath], { timeout: 3000 });
+          if (r.code === 0 && typeof r.stdout === "string") raw = r.stdout;
+        } catch { /* fall back to preview */ }
+      }
+      const body = typeof raw === "string"
+        ? parseSkillFrontmatter(raw).body.trim()
+        : (skill.preview || "");
+      const blocks = splitMarkdownBlocks(body);
+      if (typeof raw === "string") {
+        this.skillBodyCache.set(targetPath, { body, blocks });
+      }
+      if (this.mode === "skill-detail" && this.detailSkill?.path === targetPath && this.detailRev === rev) {
+        this.detailBody = body;
+        this.detailBlocks = blocks;
         this.detailLoading = false;
+        this.detailRev++;
+        this.detailScroll.scroll_to_item(0);
         cx.notify();
       }
     });
@@ -1855,11 +1863,12 @@ export default class Pilot extends View {
             el.children(
               blocks.map((block, i) =>
                 div()
-                  .id(`skill-detail-block-${skill.name}-${i}`)
+                  .id(`skill-detail-block-${skill.name}-${this.detailRev}-${i}`)
+                  .flex_none()
                   .w_full()
                   .min_w(0)
                   .child(
-                    TextView.markdown(`skill-detail-md-${skill.name}-${i}`, block)
+                    TextView.markdown(`skill-detail-md-${skill.name}-${this.detailRev}-${i}`, block)
                       .selectable(true)
                       .scrollable(false)
                       .raw_html(false)
