@@ -46,6 +46,7 @@ const MOD = "mods/pilot";
 const SKILL_ROW_H = 34;
 const SESSION_ROW_H = 46;
 const SKILL_LIST_H = 340;
+const DETAIL_VIEW_H = 424;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
 
@@ -1984,8 +1985,10 @@ export default class Pilot extends View {
 
     return v_flex()
       .id("pilot-skill-detail")
-      .flex_1()
-      .min_h(0)
+      .h(DETAIL_VIEW_H)
+      .w_full()
+      .flex_none()
+      .overflow_hidden()
       .track_focus(this.detailFocus)
       .key_context("PilotDetail")
       .on_action("pilot_back", (_e, cx) => {
@@ -2112,6 +2115,7 @@ export default class Pilot extends View {
         v_flex()
           .id(`skill-detail-scroll-${skill.name}`)
           .flex_1()
+          .w_full()
           .min_h(0)
           .overflow_y_scrollbar()
           .track_scroll(this.detailScroll)
