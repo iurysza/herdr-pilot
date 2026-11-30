@@ -26,10 +26,61 @@ import {
   buildFtsQuery,
   claudeProjectDir,
   cursorProjectDir,
+  extractPromptSkillNames,
   extractSnippet,
   normalizeCwd,
   piSessionDir,
+  skillNameFromPath,
 } from "./model.js";
+
+const INDEX_SCHEMA_VERSION = "2";
+const READ_TOOL_NAMES = new Set(["read", "read_file", "view_file", "open_file"]);
+const SHELL_TOOL_NAMES = new Set(["bash", "sh", "exec_command", "shell_command", "run_command", "run_shell_command"]);
+
+function addSkills(set, list) {
+  if (!list) return;
+  for (const name of list) {
+    if (name) set.add(name);
+  }
+}
+
+function addSkillFromTool(set, rawToolName, rawArgs) {
+  const tool = String(rawToolName || "").trim().toLowerCase();
+  if (!tool) return;
+  let args = rawArgs;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { args = { raw: args }; }
+  }
+  if (!args || typeof args !== "object") return;
+
+  if (tool === "skill") {
+    const val = args.skill ?? args.name;
+    if (typeof val === "string" && val.trim()) {
+      const clean = val.trim().replace(/^\/+/, "");
+      const leaf = clean.includes(":") ? clean.split(":").pop() : clean;
+      if (leaf) set.add(leaf.toLowerCase());
+    }
+    return;
+  }
+
+  if (READ_TOOL_NAMES.has(tool)) {
+    for (const key of ["path", "Path", "file_path", "filePath", "AbsolutePath", "target_file"]) {
+      const sk = skillNameFromPath(args[key]);
+      if (sk) set.add(sk);
+    }
+    return;
+  }
+
+  if (SHELL_TOOL_NAMES.has(tool)) {
+    const cmd = args.command ?? args.cmd ?? args.CommandLine ?? args.script ?? "";
+    if (typeof cmd === "string" && cmd.includes("SKILL.md") && /\b(?:cat|head|tail|sed|awk|less|bat|nl)\b/.test(cmd)) {
+      for (const m of cmd.matchAll(/["']?([^\s"']+[\\/]SKILL\.md)["']?/gi)) {
+        const sk = skillNameFromPath(m[1]);
+        if (sk) set.add(sk);
+      }
+    }
+  }
+}
 
 const MAX_READ_BYTES = 512 * 1024;
 const MAX_SEARCH_TEXT = 48 * 1024;
@@ -147,6 +198,20 @@ export function openIndexDb(dbPath = defaultDbPath()) {
       tokenize='unicode61 remove_diacritics 2'
     );
 
+    CREATE TABLE IF NOT EXISTS index_meta (
+      k TEXT PRIMARY KEY,
+      v TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS skill_uses (
+      session_key TEXT NOT NULL,
+      agent TEXT NOT NULL,
+      skill_name TEXT NOT NULL,
+      PRIMARY KEY (session_key, skill_name)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_skill_uses_agent_skill ON skill_uses(agent, skill_name);
+
     CREATE TRIGGER IF NOT EXISTS sessions_ai AFTER INSERT ON sessions BEGIN
       INSERT INTO sessions_fts(rowid, search_text, title, cwd)
       VALUES (new.rowid, new.search_text, new.title, new.cwd);
@@ -164,6 +229,13 @@ export function openIndexDb(dbPath = defaultDbPath()) {
       VALUES (new.rowid, new.search_text, new.title, new.cwd);
     END;
   `);
+
+  const verRow = db.prepare("SELECT v FROM index_meta WHERE k = 'schema_version'").get();
+  if (verRow?.v !== INDEX_SCHEMA_VERSION) {
+    // Preserve existing FTS rows while scheduling a one-time incremental backfill for skill_uses.
+    db.exec("UPDATE sessions SET file_mtime = 0");
+    db.prepare("INSERT OR REPLACE INTO index_meta (k, v) VALUES ('schema_version', ?)").run(INDEX_SCHEMA_VERSION);
+  }
   return db;
 }
 
@@ -231,6 +303,7 @@ function parsePiCandidate(cand) {
   let id = "", cwd = "", customName = "", firstUser = "", modelName = "";
   let userCount = 0;
   const chunks = [];
+  const skills = new Set();
   for (const line of raw.split("\n")) {
     if (!line.startsWith("{")) continue;
     let o;
@@ -239,11 +312,19 @@ function parsePiCandidate(cand) {
     else if (o.type === "session_info" && o.name) customName = o.name;
     else if (o.type === "model_change" && o.modelId) modelName = o.modelId;
     else if (o.type === "message" && (o.message?.role === "user" || o.message?.role === "assistant")) {
+      if (o.message.role === "assistant" && Array.isArray(o.message.content)) {
+        for (const b of o.message.content) {
+          if (b && (b.type === "toolCall" || b.type === "tool_use")) {
+            addSkillFromTool(skills, b.name, b.arguments ?? b.input);
+          }
+        }
+      }
       const txt = extractTextBlock(o.message.content);
       if (!txt) continue;
       if (o.message.role === "user") {
         userCount++;
         if (!firstUser && cleanLine(txt)) firstUser = txt;
+        addSkills(skills, extractPromptSkillNames(txt, "pi"));
       }
       chunks.push(txt);
     }
@@ -262,6 +343,7 @@ function parsePiCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText([customName, ...chunks]),
+    skills: [...skills],
   };
 }
 
@@ -300,6 +382,7 @@ function parseClaudeCandidate(cand) {
   const raw = readBounded(cand.file);
   let cwd = "", summary = "", firstUser = "", branch = "";
   const chunks = [];
+  const skills = new Set();
   for (const line of raw.split("\n")) {
     if (!line.startsWith("{")) continue;
     let o;
@@ -308,10 +391,18 @@ function parseClaudeCandidate(cand) {
     if (!branch && typeof o.gitBranch === "string") branch = o.gitBranch;
     if (o.type === "summary" && typeof o.summary === "string") summary = o.summary;
     if ((o.type === "user" || o.type === "assistant") && !o.isSidechain && !o.isMeta && o.message) {
+      if (o.type === "assistant" && Array.isArray(o.message.content)) {
+        for (const b of o.message.content) {
+          if (b && b.type === "tool_use") addSkillFromTool(skills, b.name, b.input);
+        }
+      }
       if (o.type === "user" && Array.isArray(o.message.content) && o.message.content.some((x) => x?.type === "tool_result")) continue;
       const txt = extractTextBlock(o.message.content);
       if (!txt) continue;
-      if (o.type === "user" && !firstUser && cleanLine(txt)) firstUser = txt;
+      if (o.type === "user") {
+        if (!firstUser && cleanLine(txt)) firstUser = txt;
+        addSkills(skills, extractPromptSkillNames(txt, "claude"));
+      }
       chunks.push(txt);
     }
   }
@@ -329,6 +420,7 @@ function parseClaudeCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText([summary, ...chunks]),
+    skills: [...skills],
   };
 }
 
@@ -370,16 +462,25 @@ function parseCursorCandidate(cand) {
   const raw = readBounded(cand.file);
   let firstUser = "";
   const chunks = [];
+  const skills = new Set();
   for (const line of raw.split("\n")) {
     if (!line.startsWith("{")) continue;
     let o;
     try { o = JSON.parse(line); } catch { continue; }
     if ((o.role === "user" || o.role === "assistant") && o.message) {
+      if (o.role === "assistant" && Array.isArray(o.message.content)) {
+        for (const b of o.message.content) {
+          if (b && b.type === "tool_use") addSkillFromTool(skills, b.name, b.input);
+        }
+      }
       const txt = extractTextBlock(o.message.content);
       if (!txt || txt.trimStart().startsWith('[{"role":"system"')) continue;
       const m = /<user_query>\s*([\s\S]*?)\s*<\/user_query>/.exec(txt);
       const clean = m ? m[1] : txt;
-      if (o.role === "user" && !firstUser && cleanLine(clean)) firstUser = clean;
+      if (o.role === "user") {
+        if (!firstUser && cleanLine(clean)) firstUser = clean;
+        addSkills(skills, extractPromptSkillNames(clean, "cursor"));
+      }
       chunks.push(clean);
     }
   }
@@ -397,6 +498,7 @@ function parseCursorCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
+    skills: [...skills],
   };
 }
 
@@ -449,6 +551,7 @@ function parseAgyCandidate(cand) {
     if (Array.isArray(uris) && uris[0]) cwd = fileUriToPath(uris[0]);
   } catch { /* ignore */ }
   const chunks = [r.title, r.preview];
+  const skills = new Set();
   if (cand.file && existsSync(cand.file)) {
     try {
       const raw = readBounded(cand.file);
@@ -458,9 +561,16 @@ function parseAgyCandidate(cand) {
         try { o = JSON.parse(line); } catch { continue; }
         if (o.type === "USER_INPUT" && typeof o.content === "string") {
           const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(o.content);
-          chunks.push(m ? m[1] : o.content);
-        } else if (o.type === "PLANNER_RESPONSE" && typeof o.content === "string") {
-          chunks.push(o.content);
+          const userTxt = m ? m[1] : o.content;
+          chunks.push(userTxt);
+          addSkills(skills, extractPromptSkillNames(userTxt, "agy"));
+        } else if (o.type === "PLANNER_RESPONSE") {
+          if (typeof o.content === "string") chunks.push(o.content);
+          if (Array.isArray(o.tool_calls)) {
+            for (const tc of o.tool_calls) {
+              if (tc) addSkillFromTool(skills, tc.name, tc.args ?? tc.arguments);
+            }
+          }
         }
       }
     } catch { /* ignore */ }
@@ -479,6 +589,7 @@ function parseAgyCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
+    skills: [...skills],
   };
 }
 
@@ -526,6 +637,8 @@ function discoverCodex(home) {
 function parseCodexCandidate(cand) {
   const r = cand.row;
   const chunks = [r.title, r.first_user_message, r.preview];
+  const skills = new Set();
+  if (r.first_user_message) addSkills(skills, extractPromptSkillNames(r.first_user_message, "codex"));
   if (cand.file && existsSync(cand.file)) {
     try {
       const raw = readBounded(cand.file);
@@ -534,10 +647,18 @@ function parseCodexCandidate(cand) {
         let o;
         try { o = JSON.parse(line); } catch { continue; }
         if (o.type === "event_msg" && (o.payload?.type === "user_message" || o.payload?.type === "agent_message")) {
-          if (typeof o.payload.message === "string") chunks.push(o.payload.message);
+          if (typeof o.payload.message === "string") {
+            chunks.push(o.payload.message);
+            if (o.payload.type === "user_message") addSkills(skills, extractPromptSkillNames(o.payload.message, "codex"));
+          }
         } else if (o.type === "response_item" && o.payload?.type === "message" && (o.payload.role === "user" || o.payload.role === "assistant")) {
           const txt = extractTextBlock(o.payload.content);
-          if (txt && !CODEX_BOILERPLATE.test(txt)) chunks.push(txt);
+          if (txt && !CODEX_BOILERPLATE.test(txt)) {
+            chunks.push(txt);
+            if (o.payload.role === "user") addSkills(skills, extractPromptSkillNames(txt, "codex"));
+          }
+        } else if (o.type === "response_item" && o.payload?.type === "function_call") {
+          addSkillFromTool(skills, o.payload.name, o.payload.arguments);
         }
       }
     } catch { /* ignore */ }
@@ -556,6 +677,7 @@ function parseCodexCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
+    skills: [...skills],
   };
 }
 
@@ -593,20 +715,26 @@ function discoverOpencode(home) {
 function parseOpencodeCandidate(cand, ocDb) {
   const r = cand.row;
   const chunks = [r.title, r.slug];
+  const skills = new Set();
   let firstText = "";
   if (ocDb) {
     try {
       const parts = ocDb.prepare(`
-        SELECT json_extract(data, '$.text') AS txt
+        SELECT type, json_extract(data, '$.text') AS txt,
+               json_extract(data, '$.tool') AS tool_name,
+               json_extract(data, '$.state.input') AS tool_input
         FROM session_part
-        WHERE session_id = ? AND type = 'text'
+        WHERE session_id = ? AND type IN ('text', 'tool')
         ORDER BY time_created ASC
-        LIMIT 80
+        LIMIT 120
       `).all(cand.id);
       for (const p of parts) {
-        if (typeof p.txt === "string" && p.txt.trim()) {
+        if (p.type === "text" && typeof p.txt === "string" && p.txt.trim()) {
           if (!firstText) firstText = p.txt;
           chunks.push(p.txt);
+          addSkills(skills, extractPromptSkillNames(p.txt, "opencode"));
+        } else if (p.type === "tool" && p.tool_name) {
+          addSkillFromTool(skills, p.tool_name, p.tool_input);
         }
       }
     } catch { /* ignore */ }
@@ -624,6 +752,7 @@ function parseOpencodeCandidate(cand, ocDb) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
+    skills: [...skills],
   };
 }
 
@@ -678,6 +807,9 @@ export function syncIndex(db, { agent = "all", home = homedir(), budgetMs = Infi
       search_text = excluded.search_text
   `);
 
+  const delSkills = db.prepare("DELETE FROM skill_uses WHERE session_key = ?");
+  const insSkill = db.prepare("INSERT OR IGNORE INTO skill_uses (session_key, agent, skill_name) VALUES (?, ?, ?)");
+
   const ocDb = dirty.some((c) => c.agent === "opencode")
     ? openExternalSqlite(join(home, ".local", "share", "opencode", "opencode.db"))
     : null;
@@ -704,6 +836,12 @@ export function syncIndex(db, { agent = "all", home = homedir(), budgetMs = Infi
         rec.title, rec.preview, rec.meta, rec.updatedAt,
         rec.mtime, rec.size, rec.searchText,
       );
+      delSkills.run(rec.key);
+      if (Array.isArray(rec.skills)) {
+        for (const sk of rec.skills) {
+          if (sk) insSkill.run(rec.key, rec.agent, sk);
+        }
+      }
       indexed++;
     }
     db.exec("COMMIT");
@@ -811,14 +949,41 @@ export function querySearchSessions(db, query, { agent = "all", cwd = "", limit 
   });
 }
 
+export function querySkillCounts(db) {
+  const rows = db.prepare(`
+    SELECT skill_name, agent, COUNT(*) AS count
+    FROM skill_uses
+    GROUP BY skill_name, agent
+  `).all();
+  const counts = {};
+  for (const r of rows) {
+    const name = String(r.skill_name || "").toLowerCase();
+    if (!name) continue;
+    const n = Number(r.count) || 0;
+    if (!counts[name]) counts[name] = { total: 0, byAgent: {} };
+    counts[name].byAgent[r.agent] = n;
+    counts[name].total += n;
+  }
+  const staleRow = db.prepare("SELECT COUNT(*) AS stale FROM sessions WHERE file_mtime = 0").get();
+  return { counts, stale: Number(staleRow?.stale) || 0 };
+}
+
 export function getIndexStats(db, dbPath) {
   const byAgent = db.prepare("SELECT agent, COUNT(*) AS count FROM sessions GROUP BY agent ORDER BY count DESC").all();
   const total = byAgent.reduce((acc, r) => acc + Number(r.count), 0);
+  const skillRow = db.prepare("SELECT COUNT(*) AS uses, COUNT(DISTINCT skill_name) AS skills FROM skill_uses").get();
   let sizeBytes = 0;
   if (dbPath && dbPath !== ":memory:" && existsSync(dbPath)) {
     try { sizeBytes = statSync(dbPath).size; } catch { /* ignore */ }
   }
-  return { total, byAgent, sizeBytes, dbPath };
+  return {
+    total,
+    byAgent,
+    skillUses: Number(skillRow?.uses) || 0,
+    distinctSkills: Number(skillRow?.skills) || 0,
+    sizeBytes,
+    dbPath,
+  };
 }
 
 // ---- CLI ----
@@ -893,10 +1058,22 @@ if (isMain) {
         limit: Number(args.limit) || 40,
       });
       process.stdout.write(JSON.stringify({ ok: true, sessions, indexing: sync.remaining > 0, remaining: sync.remaining }));
+    } else if (cmd === "skill-counts") {
+      const sync = args["no-sync"] ? { indexed: 0, remaining: 0 } : syncIndex(db, {
+        agent: args.agent || "all",
+        budgetMs: 60,
+        maxToIndex: 25,
+        recentOnly: true,
+      });
+      const res = querySkillCounts(db);
+      if (sync.remaining > 0 || res.stale > 0 || getIndexStats(db).total === 0) {
+        triggerBackgroundBackfill(dbPath);
+      }
+      process.stdout.write(JSON.stringify({ ok: true, counts: res.counts, indexing: sync.remaining > 0 || res.stale > 0 }));
     } else if (cmd === "stats") {
       process.stdout.write(JSON.stringify({ ok: true, ...getIndexStats(db, dbPath) }, null, 2) + "\n");
     } else {
-      process.stderr.write("Usage: session-index.mjs <sync|list|search|stats> [--agent all|pi|agy|claude|codex|opencode|cursor] [--cwd dir] [--query text] [--limit n] [--db path]\n");
+      process.stderr.write("Usage: session-index.mjs <sync|list|search|skill-counts|stats> [--agent all|pi|agy|claude|codex|opencode|cursor] [--cwd dir] [--query text] [--limit n] [--db path]\n");
       process.exit(2);
     }
   } catch (err) {

@@ -159,17 +159,17 @@ function unquoteYaml(val) {
   return s;
 }
 
-// Lightweight frontmatter parser for SKILL.md (handles quoted strings, folded/literal blocks, and nested metadata.category).
+// Lightweight frontmatter parser for SKILL.md (handles quoted strings, folded/literal blocks, nested metadata.category, and disable-model-invocation).
 export function parseSkillFrontmatter(content) {
   if (typeof content !== "string" || !content.startsWith("---")) {
-    return { name: "", description: "", category: undefined, body: content ?? "" };
+    return { name: "", description: "", category: undefined, userOnly: false, body: content ?? "" };
   }
   const end = content.indexOf("\n---", 3);
-  if (end < 0) return { name: "", description: "", category: undefined, body: content };
+  if (end < 0) return { name: "", description: "", category: undefined, userOnly: false, body: content };
   const fm = content.slice(3, end).replace(/^\r?\n/, "");
   const body = content.slice(end + 4).replace(/^\r?\n/, "");
 
-  let name = "", description = "", category = undefined;
+  let name = "", description = "", category = undefined, userOnly = false;
   let inMetadata = false;
   const lines = fm.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -183,6 +183,10 @@ export function parseSkillFrontmatter(content) {
     if (pad.length === 0) {
       if (key === "metadata") { inMetadata = true; continue; }
       if (key === "name") { name = unquoteYaml(rawVal); continue; }
+      if (key === "disable-model-invocation") {
+        userOnly = unquoteYaml(rawVal).toLowerCase() === "true";
+        continue;
+      }
       if (key === "description") {
         if (rawVal === "|" || rawVal === ">" || rawVal === "|-" || rawVal === ">-" || rawVal === "") {
           const buf = [];
@@ -200,7 +204,66 @@ export function parseSkillFrontmatter(content) {
       if (c) category = c;
     }
   }
-  return { name, description, category, body };
+  return { name, description, category, userOnly, body };
+}
+
+const BUILTIN_SLASH_COMMANDS = new Set([
+  "new", "clear", "compact", "exit", "quit", "help", "model", "status", "login", "logout",
+  "resume", "cost", "settings", "config", "init", "memory", "doctor", "bug", "review",
+  "mcp", "agents", "hooks", "permissions", "vim", "theme", "terminal-setup", "upgrade",
+  "release-notes", "ide", "add-dir", "export", "context", "todos", "bashes", "plugin",
+  "reload", "session", "tree", "fork", "name", "hotkeys", "scoped-models", "share", "copy",
+]);
+
+// Extract a skill folder name from a local SKILL.md path (ignoring remote URLs).
+export function skillNameFromPath(rawPath) {
+  if (typeof rawPath !== "string") return null;
+  let p = rawPath.trim();
+  while (p.length >= 2 && ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'")))) {
+    p = p.slice(1, -1).trim();
+  }
+  if (!p || /^https?:\/\//i.test(p)) return null;
+  const m = /(?:^|[\\/])([A-Za-z0-9._-]+)[\\/]SKILL\.md$/i.exec(p);
+  if (!m) return null;
+  const name = m[1].trim();
+  if (!name || name === "." || name === "..") return null;
+  return name.toLowerCase();
+}
+
+// Extract explicitly invoked skill names from a user prompt or Pi expanded <skill name="..."> block.
+export function extractPromptSkillNames(text, agent = "") {
+  if (typeof text !== "string" || !text.trim()) return [];
+  const found = new Set();
+  const add = (raw) => {
+    const clean = String(raw || "").trim().toLowerCase();
+    if (clean && !BUILTIN_SLASH_COMMANDS.has(clean)) found.add(clean);
+  };
+
+  // Pi expanded skill XML: <skill name="writing" location="...">
+  for (const m of text.matchAll(/<skill\s+[^>]*\bname=["']([A-Za-z0-9._-]+)["']/gi)) {
+    add(m[1]);
+  }
+  // Pi explicit command: /skill:<name>
+  for (const m of text.matchAll(/(?:^|\s)\/skill:([A-Za-z0-9._-]+)(?=$|\s|[,.:;!?])/gi)) {
+    add(m[1]);
+  }
+  // Claude slash command wrapper: <command-name>/writing</command-name>
+  for (const m of text.matchAll(/<command-name>\s*\/?([A-Za-z0-9._:-]+)\s*<\/command-name>/gi)) {
+    const raw = m[1].includes(":") ? m[1].split(":").pop() : m[1];
+    add(raw);
+  }
+  // Codex $skill trigger (only lowercase kebab/slug tokens, avoiding $HOME / $PATH / $1)
+  if (agent === "codex") {
+    for (const m of text.matchAll(/(?:^|\s)\$([a-z][a-z0-9-]{1,48})(?=$|\s|[,.:;!?])/g)) {
+      add(m[1]);
+    }
+  }
+  // Leading /<skill-name> slash command at the start of a user prompt
+  const lead = /^\s*\/([a-z][a-z0-9._-]{1,48})(?=$|\s)/i.exec(text);
+  if (lead && !lead[1].includes("/")) {
+    add(lead[1]);
+  }
+  return [...found];
 }
 
 function normalizeTitleKey(s) {

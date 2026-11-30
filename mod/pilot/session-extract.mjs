@@ -134,6 +134,7 @@ export function scanSkills(agentId, cwd, home = homedir()) {
         categoryId: cat.id,
         categoryLabel: cat.label,
         categoryOrder: cat.order,
+        userOnly: Boolean(fm.userOnly),
         path: resolve(skillFile),
         scope,
         preview: previewOfBody(stripLeadingTitle(fm.body, name)),

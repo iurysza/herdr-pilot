@@ -334,6 +334,63 @@ async function main() {
     assert.ok(blocks[3].startsWith("- Keep clean"));
   });
 
+  test("parseSkillFrontmatter, skillNameFromPath, extractPromptSkillNames, and skill_uses counts", () => {
+    const uo = model.parseSkillFrontmatter("---\nname: bro\ndisable-model-invocation: true\n---\n# Bro\n");
+    assert.equal(uo.userOnly, true);
+    const auto = model.parseSkillFrontmatter("---\nname: writing\n---\n# Writing\n");
+    assert.equal(auto.userOnly, false);
+
+    assert.equal(model.skillNameFromPath('"/Users/me/.agents/skills/better-ui/SKILL.md"'), "better-ui");
+    assert.equal(model.skillNameFromPath("https://example.com/skills/bro/SKILL.md"), null);
+
+    assert.deepEqual(
+      model.extractPromptSkillNames('<skill name="writing" location="/x/SKILL.md">body</skill>', "pi"),
+      ["writing"],
+    );
+    assert.deepEqual(model.extractPromptSkillNames("/skill:git-worktrees fix branch", "pi"), ["git-worktrees"]);
+    assert.deepEqual(model.extractPromptSkillNames("$adr record decision", "codex"), ["adr"]);
+    assert.deepEqual(model.extractPromptSkillNames("/clear", "claude"), []);
+
+    const root = mkdtempSync(join(tmpdir(), "pilot-skills-usage-"));
+    try {
+      const piDir = join(root, ".pi", "agent", "sessions", "--Users-me-repo--");
+      const clDir = join(root, ".claude", "projects", "-Users-me-repo");
+      mkdirSync(piDir, { recursive: true });
+      mkdirSync(clDir, { recursive: true });
+
+      writeFileSync(join(piDir, "s1.jsonl"), [
+        JSON.stringify({ type: "session", id: "pi-1", cwd: "/Users/me/repo" }),
+        JSON.stringify({ type: "message", message: { role: "user", content: "/skill:bro rewrite this" } }),
+        JSON.stringify({ type: "message", message: { role: "assistant", content: [
+          { type: "toolCall", name: "read", arguments: { path: "/Users/me/.agents/skills/writing/SKILL.md" } },
+          { type: "toolCall", name: "read", arguments: { path: "/Users/me/.agents/skills/writing/SKILL.md" } },
+          { type: "toolCall", name: "write", arguments: { path: "/Users/me/.agents/skills/ignored-edit/SKILL.md" } },
+        ] } }),
+      ].join("\n"));
+
+      writeFileSync(join(clDir, "cl-1.jsonl"), [
+        JSON.stringify({ type: "assistant", cwd: "/Users/me/repo", message: { content: [
+          { type: "tool_use", name: "Skill", input: { skill: "writing" } },
+          { type: "tool_use", name: "Read", input: { file_path: "/Users/me/.claude/skills/git-worktrees/SKILL.md" } },
+        ] } }),
+      ].join("\n"));
+
+      const db = index.openIndexDb(join(root, "idx.sqlite"));
+      try {
+        index.syncIndex(db, { home: root, agent: "all" });
+        const { counts } = index.querySkillCounts(db);
+        assert.deepEqual(counts.writing, { total: 2, byAgent: { pi: 1, claude: 1 } });
+        assert.deepEqual(counts.bro, { total: 1, byAgent: { pi: 1 } });
+        assert.deepEqual(counts["git-worktrees"], { total: 1, byAgent: { claude: 1 } });
+        assert.equal(counts["ignored-edit"], undefined, "write tool on SKILL.md does not count as activation");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

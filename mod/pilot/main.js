@@ -122,6 +122,10 @@ function skillCache() {
   return (globalThis.__pilotSkillCache ??= new Map());
 }
 
+function skillUsageCache() {
+  return (globalThis.__pilotSkillUsageCache ??= new Map());
+}
+
 function sessionCache() {
   return (globalThis.__pilotSessionCache ??= new Map());
 }
@@ -185,6 +189,9 @@ export default class Pilot extends View {
     this.skills = cached ? cached.skills : [];
     this.loadingSkills = !cached;
     this.skillError = null;
+    const cachedUsage = skillUsageCache().get("all");
+    this.skillUsage = cachedUsage ? cachedUsage.counts : {};
+    this.indexingSkillUsage = false;
 
     this.input = InputState.new({ placeholder: "Search skills…" });
     this.input.on("change", (_e, cx) => {
@@ -214,6 +221,7 @@ export default class Pilot extends View {
 
     if (!checking()) {
       this.hydrateTargetAndSkills(cx);
+      this.hydrateSkillUsage(cx);
       cx.spawn(async (cx) => {
         for (;;) {
           const cmd = await nextCommand();
@@ -280,6 +288,43 @@ export default class Pilot extends View {
         cx.notify();
       }
     });
+  }
+
+  hydrateSkillUsage(cx) {
+    const hit = skillUsageCache().get("all");
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS && !hit.indexing) {
+      this.skillUsage = hit.counts;
+      this.indexingSkillUsage = false;
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const script = `${this.scriptsDir()}/session-index.mjs`;
+        const r = await exec("node", [script, "skill-counts", "--agent", this.target.agent || "all"], { timeout: 6000 });
+        if (r.code === 0 && r.stdout.trim()) {
+          const data = JSON.parse(r.stdout);
+          if (data.ok && data.counts && typeof data.counts === "object") {
+            this.skillUsage = data.counts;
+            this.indexingSkillUsage = Boolean(data.indexing);
+            skillUsageCache().set("all", { at: Date.now(), counts: data.counts, indexing: this.indexingSkillUsage });
+            cx.notify();
+          }
+        }
+      } catch { /* non-fatal */ }
+    });
+  }
+
+  skillUsageFor(skillName) {
+    const entry = this.skillUsage?.[String(skillName || "").toLowerCase()] ?? null;
+    const total = Number(entry?.total) || 0;
+    const byAgent = entry?.byAgent && typeof entry.byAgent === "object" ? entry.byAgent : {};
+    const agent = this.target.agent;
+    const harnessCount = agent && agent !== "shell" ? (Number(byAgent[agent]) || 0) : total;
+    const breakdown = Object.entries(byAgent)
+      .filter(([, n]) => Number(n) > 0)
+      .map(([id, n]) => ({ id, label: AGENTS[id]?.label ?? id, count: Number(n) }))
+      .sort((a, b) => (a.id === agent ? -1 : b.id === agent ? 1 : b.count - a.count || a.label.localeCompare(b.label)));
+    return { harnessCount, total, byAgent, breakdown };
   }
 
   close() {
@@ -1329,6 +1374,7 @@ export default class Pilot extends View {
     for (let i = first; i < end; i++) {
       const sk = list[i];
       const active = i === this.skillIndex;
+      const usage = this.skillUsageFor(sk.name);
       rows.push(
         v_flex()
           .id(`skill-row-${sk.name}`)
@@ -1355,7 +1401,7 @@ export default class Pilot extends View {
           })
           .child(
             h_flex()
-              .gap(6)
+              .gap(5)
               .items_center()
               .min_w(0)
               .child(
@@ -1373,12 +1419,38 @@ export default class Pilot extends View {
                   div()
                     .px(5)
                     .py(1)
+                    .flex_none()
                     .rounded(4)
                     .bg(alpha(t.accent, "20"))
                     .text_size(9.5)
                     .font_semibold()
                     .text_color(t.accent)
                     .child("local"),
+                ),
+              )
+              .when(Boolean(sk.userOnly), (el) =>
+                el.child(
+                  div()
+                    .px(4)
+                    .py(1)
+                    .flex_none()
+                    .rounded(4)
+                    .bg(alpha(t.foreground, "0c"))
+                    .text_size(9.5)
+                    .font_medium()
+                    .text_color(t.muted)
+                    .child("user"),
+                ),
+              )
+              .when(usage.harnessCount > 0, (el) =>
+                el.child(
+                  mono(
+                    div()
+                      .flex_none()
+                      .text_size(10.5)
+                      .text_color(active ? t.muted : t.dim)
+                      .child(`${usage.harnessCount}×`),
+                  ),
                 ),
               ),
           )
@@ -1412,6 +1484,66 @@ export default class Pilot extends View {
       .children(rows);
   }
 
+  renderSkillMetaRow(t, skill, detailed = false) {
+    const usage = this.skillUsageFor(skill.name);
+    const harnessLabel = AGENTS[this.target.agent]?.label ?? "this harness";
+    const isRealHarness = this.target.agent && this.target.agent !== "shell";
+
+    let usageLabel = "";
+    if (detailed) {
+      if (usage.breakdown.length > 0) {
+        usageLabel = usage.breakdown.map((b) => `${b.count}× ${b.label}`).join(" · ");
+      } else if (this.indexingSkillUsage) {
+        usageLabel = "Indexing usage…";
+      } else {
+        usageLabel = isRealHarness ? `0× in ${harnessLabel}` : "Not activated yet";
+      }
+    } else if (isRealHarness) {
+      if (usage.harnessCount > 0) {
+        usageLabel = usage.total > usage.harnessCount
+          ? `${usage.harnessCount}× in ${harnessLabel} · ${usage.total}× total`
+          : `${usage.harnessCount}× in ${harnessLabel}`;
+      } else if (usage.total > 0) {
+        usageLabel = `0× in ${harnessLabel} · ${usage.total}× total`;
+      } else if (this.indexingSkillUsage) {
+        usageLabel = "Indexing usage…";
+      } else {
+        usageLabel = `0× in ${harnessLabel}`;
+      }
+    } else if (usage.total > 0) {
+      usageLabel = `${usage.total}× total`;
+    } else if (this.indexingSkillUsage) {
+      usageLabel = "Indexing usage…";
+    } else {
+      usageLabel = "0× used";
+    }
+
+    return h_flex()
+      .gap(6)
+      .items_center()
+      .min_w(0)
+      .child(
+        div()
+          .px(6)
+          .py(1)
+          .flex_none()
+          .rounded(4)
+          .bg(skill.userOnly ? alpha(t.accent, "1a") : alpha(t.foreground, "0c"))
+          .text_size(10)
+          .font_medium()
+          .text_color(skill.userOnly ? t.accent : t.muted)
+          .child(skill.userOnly ? "User only" : "Agent + user"),
+      )
+      .child(
+        div()
+          .min_w(0)
+          .truncate()
+          .text_size(11)
+          .text_color(usage.harnessCount > 0 || usage.total > 0 ? t.muted : t.dim)
+          .child(usageLabel),
+      );
+  }
+
   renderSkillDetail(t, skill) {
     if (!skill) {
       return v_flex()
@@ -1438,7 +1570,7 @@ export default class Pilot extends View {
       .child(
         v_flex()
           .flex_none()
-          .gap(4)
+          .gap(5)
           .child(
             h_flex()
               .gap(6)
@@ -1468,6 +1600,7 @@ export default class Pilot extends View {
                 ),
               ),
           )
+          .child(this.renderSkillMetaRow(t, skill, false))
           .when(Boolean(skill.description), (el) =>
             el.child(
               div()
@@ -1621,6 +1754,7 @@ export default class Pilot extends View {
                     ),
                   ),
               )
+              .child(this.renderSkillMetaRow(t, skill, true))
               .when(Boolean(skill.description), (el) =>
                 el.child(
                   div()

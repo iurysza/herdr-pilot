@@ -71,6 +71,7 @@ flowchart LR
 ./bin/pilot-sessions search "plannotator"                  # BM25 search with «highlighted» snippets
 ./bin/pilot-sessions search --query "overlay" --agent pi   # filter by harness (--cwd also supported)
 ./bin/pilot-sessions list --agent agy --limit 20           # list recent sessions
+./bin/pilot-sessions skill-counts                          # skill activation counts per harness
 ./bin/pilot-sessions stats                                 # counts per harness and database size
 ```
 
