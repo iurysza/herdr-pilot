@@ -20,6 +20,7 @@ import {
   extractLastAssistantText,
   extractSnippet,
   parseSkillFrontmatter,
+  parseTerminalAddress,
   piSessionDir,
   previewOfBody,
   resolveCategory,
@@ -336,14 +337,95 @@ function resolveOpencode(argv, cwd, pid, home) {
   throw new Error(`No OpenCode session found for ${cwd}.`);
 }
 
+function readTailRemote(machine, filePath, maxBytes = TAIL_BYTES) {
+  const r = runCmd("hc", ["exec", "--on", machine, "--", "tail", "-c", String(maxBytes), filePath]);
+  if (r.code === 0 && r.stdout) {
+    const text = r.stdout;
+    if (Buffer.byteLength(text, "utf8") >= maxBytes) {
+      const nl = text.indexOf("\n");
+      return nl >= 0 ? text.slice(nl + 1) : text;
+    }
+    return text;
+  }
+  const f = runCmd("hc", ["file", "read", "--on", machine, filePath]);
+  if (f.code === 0) return f.stdout;
+  throw new Error(`Cannot read remote session file ${machine}:${filePath}: ${(r.stderr || f.stderr || "failed").trim()}`);
+}
+
+function resolveRemoteViaPilot(machine, localId) {
+  const shScript = [
+    'export PATH="$HOME/.local/share/mise/shims:$HOME/.volta/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
+    's="$HOME/.config/herdr-app/mods/pilot/session-extract.mjs"',
+    '[ -f "$s" ] || exit 127',
+    'exec node "$s" last --terminal "$1"',
+  ].join("; ");
+  const r = runCmd("hc", ["exec", "--on", machine, "--", "sh", "-lc", shScript, "pilot-remote", localId]);
+  if (r.code === 127) return { notInstalled: true };
+  if (r.code !== 0) {
+    let errMsg = r.stderr.trim();
+    try {
+      const parsed = JSON.parse(r.stdout.trim());
+      if (parsed?.error) errMsg = parsed.error;
+    } catch { /* keep stderr */ }
+    throw new Error(`Remote extract failed on ${machine}: ${errMsg || `exit ${r.code}`}`);
+  }
+  const data = JSON.parse(r.stdout.trim());
+  if (!data?.ok) throw new Error(data?.error || `Remote extract failed on ${machine}.`);
+  return {
+    agent: data.agent,
+    machine,
+    cwd: data.cwd || "",
+    how: `${data.how || "remote"} (${machine})`,
+    preloadedText: data.text,
+  };
+}
+
+function resolveRemoteFallback(machine, agent, cwd) {
+  const homeRes = runCmd("hc", ["exec", "--on", machine, "--", "sh", "-lc", 'printf %s "$HOME"']);
+  if (homeRes.code !== 0 || !homeRes.stdout.trim()) return null;
+  const remoteHome = homeRes.stdout.trim();
+  const dir = agent === "pi" && cwd
+    ? piSessionDir(cwd, remoteHome)
+    : agent === "claude" && cwd
+      ? claudeProjectDir(cwd, remoteHome)
+      : null;
+  if (!dir) return null;
+  const latest = runCmd("hc", [
+    "exec", "--on", machine, "--", "sh", "-c",
+    'ls -t "$1"/*.jsonl 2>/dev/null | head -n 1',
+    "pilot-find",
+    dir,
+  ]);
+  const file = latest.code === 0 ? latest.stdout.trim() : "";
+  if (!file) return null;
+  return { agent, machine, cwd, file, how: `newest remote ${agent} transcript (${machine})` };
+}
+
 export function resolveTerminalSession(terminal, home = homedir()) {
   const r = runCmd("hc", ["get", terminal, "--json"]);
   if (r.code !== 0) throw new Error(`hc get ${terminal} failed: ${r.stderr.trim()}`);
   const info = JSON.parse(r.stdout);
+  const { machine, localId } = parseTerminalAddress(terminal);
   const agent = detectAgent(info);
   const argv = [...(info.argv ?? []), ...(info.foreground?.argv ?? [])];
   const pid = info.foreground?.pid;
   const cwd = info.foreground?.cwd || info.cwd || "";
+
+  if (machine) {
+    if (agent === "pi") {
+      const legacy = info.labels?.["pi.session"];
+      const labeled = info.labels?.["pi.session.file"] || (legacy?.startsWith("/") ? legacy : "");
+      const flag = extractFlag(argv, ["--session"]);
+      const file = labeled || flag || "";
+      if (file) return { agent: "pi", machine, cwd, file, how: `pi.session.file label (${machine})` };
+    }
+    const viaPilot = resolveRemoteViaPilot(machine, localId);
+    if (viaPilot && !viaPilot.notInstalled) return viaPilot;
+    const fallback = resolveRemoteFallback(machine, agent, cwd);
+    if (fallback) return fallback;
+    throw new Error(`Cannot resolve ${AGENTS[agent]?.label ?? agent} session on remote machine ${machine} (install Pilot on ${machine} for full support).`);
+  }
+
   if (agent === "pi") return resolvePi(info, argv, cwd, pid, home);
   if (agent === "agy") return resolveAgy(argv, cwd, pid, home);
   if (agent === "claude") return resolveClaude(argv, cwd, pid, home);
@@ -354,6 +436,12 @@ export function resolveTerminalSession(terminal, home = homedir()) {
 }
 
 export function readLastAssistantFromSession(session) {
+  if (typeof session.preloadedText === "string") {
+    if (!session.preloadedText.trim()) {
+      throw new Error(`No assistant message found in ${AGENTS[session.agent]?.label ?? session.agent} session.`);
+    }
+    return session.preloadedText;
+  }
   let raw = "";
   if (session.agent === "opencode") {
     const sid = sqlQuote(session.sessionId);
@@ -368,6 +456,8 @@ export function readLastAssistantFromSession(session) {
     const q = sqliteQuery(session.db, sql);
     if (q.code !== 0) throw new Error(q.stderr.trim() || "Cannot read OpenCode session.");
     raw = q.stdout;
+  } else if (session.machine) {
+    raw = readTailRemote(session.machine, session.file);
   } else {
     if (!existsSync(session.file)) throw new Error(`Session file not found: ${session.file}`);
     raw = readTail(session.file);

@@ -33,7 +33,7 @@ import {
   skillNameFromPath,
 } from "./model.js";
 
-const INDEX_SCHEMA_VERSION = "2";
+const INDEX_SCHEMA_VERSION = "3";
 const READ_TOOL_NAMES = new Set(["read", "read_file", "view_file", "open_file"]);
 const SHELL_TOOL_NAMES = new Set(["bash", "sh", "exec_command", "shell_command", "run_command", "run_shell_command"]);
 
@@ -42,6 +42,19 @@ function addSkills(set, list) {
   for (const name of list) {
     if (name) set.add(name);
   }
+}
+
+function mergeSkillUses(userSet, agentSet) {
+  const names = new Set([...userSet, ...agentSet]);
+  const out = [];
+  for (const name of names) {
+    const user = userSet.has(name) ? 1 : 0;
+    // Attribute a session's activation to the user when they explicitly invoked it,
+    // so user + agent always equals total sessions without double-counting follow-up SKILL.md reads.
+    const agent = user ? 0 : (agentSet.has(name) ? 1 : 0);
+    out.push({ name, user, agent });
+  }
+  return out;
 }
 
 function addSkillFromTool(set, rawToolName, rawArgs) {
@@ -207,6 +220,9 @@ export function openIndexDb(dbPath = defaultDbPath()) {
       session_key TEXT NOT NULL,
       agent TEXT NOT NULL,
       skill_name TEXT NOT NULL,
+      user_invoked INTEGER NOT NULL DEFAULT 0,
+      agent_invoked INTEGER NOT NULL DEFAULT 0,
+      used_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (session_key, skill_name)
     );
 
@@ -229,6 +245,11 @@ export function openIndexDb(dbPath = defaultDbPath()) {
       VALUES (new.rowid, new.search_text, new.title, new.cwd);
     END;
   `);
+
+  const cols = new Set(db.prepare("PRAGMA table_info(skill_uses)").all().map((c) => c.name));
+  if (!cols.has("user_invoked")) db.exec("ALTER TABLE skill_uses ADD COLUMN user_invoked INTEGER NOT NULL DEFAULT 0;");
+  if (!cols.has("agent_invoked")) db.exec("ALTER TABLE skill_uses ADD COLUMN agent_invoked INTEGER NOT NULL DEFAULT 0;");
+  if (!cols.has("used_at")) db.exec("ALTER TABLE skill_uses ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;");
 
   const verRow = db.prepare("SELECT v FROM index_meta WHERE k = 'schema_version'").get();
   if (verRow?.v !== INDEX_SCHEMA_VERSION) {
@@ -303,7 +324,8 @@ function parsePiCandidate(cand) {
   let id = "", cwd = "", customName = "", firstUser = "", modelName = "";
   let userCount = 0;
   const chunks = [];
-  const skills = new Set();
+  const userSkills = new Set();
+  const agentSkills = new Set();
   for (const line of raw.split("\n")) {
     if (!line.startsWith("{")) continue;
     let o;
@@ -315,7 +337,7 @@ function parsePiCandidate(cand) {
       if (o.message.role === "assistant" && Array.isArray(o.message.content)) {
         for (const b of o.message.content) {
           if (b && (b.type === "toolCall" || b.type === "tool_use")) {
-            addSkillFromTool(skills, b.name, b.arguments ?? b.input);
+            addSkillFromTool(agentSkills, b.name, b.arguments ?? b.input);
           }
         }
       }
@@ -324,7 +346,7 @@ function parsePiCandidate(cand) {
       if (o.message.role === "user") {
         userCount++;
         if (!firstUser && cleanLine(txt)) firstUser = txt;
-        addSkills(skills, extractPromptSkillNames(txt, "pi"));
+        addSkills(userSkills, extractPromptSkillNames(txt, "pi"));
       }
       chunks.push(txt);
     }
@@ -343,7 +365,7 @@ function parsePiCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText([customName, ...chunks]),
-    skills: [...skills],
+    skills: mergeSkillUses(userSkills, agentSkills),
   };
 }
 
@@ -382,7 +404,8 @@ function parseClaudeCandidate(cand) {
   const raw = readBounded(cand.file);
   let cwd = "", summary = "", firstUser = "", branch = "";
   const chunks = [];
-  const skills = new Set();
+  const userSkills = new Set();
+  const agentSkills = new Set();
   for (const line of raw.split("\n")) {
     if (!line.startsWith("{")) continue;
     let o;
@@ -393,7 +416,7 @@ function parseClaudeCandidate(cand) {
     if ((o.type === "user" || o.type === "assistant") && !o.isSidechain && !o.isMeta && o.message) {
       if (o.type === "assistant" && Array.isArray(o.message.content)) {
         for (const b of o.message.content) {
-          if (b && b.type === "tool_use") addSkillFromTool(skills, b.name, b.input);
+          if (b && b.type === "tool_use") addSkillFromTool(agentSkills, b.name, b.input);
         }
       }
       if (o.type === "user" && Array.isArray(o.message.content) && o.message.content.some((x) => x?.type === "tool_result")) continue;
@@ -401,7 +424,7 @@ function parseClaudeCandidate(cand) {
       if (!txt) continue;
       if (o.type === "user") {
         if (!firstUser && cleanLine(txt)) firstUser = txt;
-        addSkills(skills, extractPromptSkillNames(txt, "claude"));
+        addSkills(userSkills, extractPromptSkillNames(txt, "claude"));
       }
       chunks.push(txt);
     }
@@ -420,7 +443,7 @@ function parseClaudeCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText([summary, ...chunks]),
-    skills: [...skills],
+    skills: mergeSkillUses(userSkills, agentSkills),
   };
 }
 
@@ -462,7 +485,8 @@ function parseCursorCandidate(cand) {
   const raw = readBounded(cand.file);
   let firstUser = "";
   const chunks = [];
-  const skills = new Set();
+  const userSkills = new Set();
+  const agentSkills = new Set();
   for (const line of raw.split("\n")) {
     if (!line.startsWith("{")) continue;
     let o;
@@ -470,7 +494,7 @@ function parseCursorCandidate(cand) {
     if ((o.role === "user" || o.role === "assistant") && o.message) {
       if (o.role === "assistant" && Array.isArray(o.message.content)) {
         for (const b of o.message.content) {
-          if (b && b.type === "tool_use") addSkillFromTool(skills, b.name, b.input);
+          if (b && b.type === "tool_use") addSkillFromTool(agentSkills, b.name, b.input);
         }
       }
       const txt = extractTextBlock(o.message.content);
@@ -479,7 +503,7 @@ function parseCursorCandidate(cand) {
       const clean = m ? m[1] : txt;
       if (o.role === "user") {
         if (!firstUser && cleanLine(clean)) firstUser = clean;
-        addSkills(skills, extractPromptSkillNames(clean, "cursor"));
+        addSkills(userSkills, extractPromptSkillNames(clean, "cursor"));
       }
       chunks.push(clean);
     }
@@ -498,7 +522,7 @@ function parseCursorCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
-    skills: [...skills],
+    skills: mergeSkillUses(userSkills, agentSkills),
   };
 }
 
@@ -551,7 +575,8 @@ function parseAgyCandidate(cand) {
     if (Array.isArray(uris) && uris[0]) cwd = fileUriToPath(uris[0]);
   } catch { /* ignore */ }
   const chunks = [r.title, r.preview];
-  const skills = new Set();
+  const userSkills = new Set();
+  const agentSkills = new Set();
   if (cand.file && existsSync(cand.file)) {
     try {
       const raw = readBounded(cand.file);
@@ -563,12 +588,12 @@ function parseAgyCandidate(cand) {
           const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(o.content);
           const userTxt = m ? m[1] : o.content;
           chunks.push(userTxt);
-          addSkills(skills, extractPromptSkillNames(userTxt, "agy"));
+          addSkills(userSkills, extractPromptSkillNames(userTxt, "agy"));
         } else if (o.type === "PLANNER_RESPONSE") {
           if (typeof o.content === "string") chunks.push(o.content);
           if (Array.isArray(o.tool_calls)) {
             for (const tc of o.tool_calls) {
-              if (tc) addSkillFromTool(skills, tc.name, tc.args ?? tc.arguments);
+              if (tc) addSkillFromTool(agentSkills, tc.name, tc.args ?? tc.arguments);
             }
           }
         }
@@ -589,7 +614,7 @@ function parseAgyCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
-    skills: [...skills],
+    skills: mergeSkillUses(userSkills, agentSkills),
   };
 }
 
@@ -637,8 +662,9 @@ function discoverCodex(home) {
 function parseCodexCandidate(cand) {
   const r = cand.row;
   const chunks = [r.title, r.first_user_message, r.preview];
-  const skills = new Set();
-  if (r.first_user_message) addSkills(skills, extractPromptSkillNames(r.first_user_message, "codex"));
+  const userSkills = new Set();
+  const agentSkills = new Set();
+  if (r.first_user_message) addSkills(userSkills, extractPromptSkillNames(r.first_user_message, "codex"));
   if (cand.file && existsSync(cand.file)) {
     try {
       const raw = readBounded(cand.file);
@@ -649,16 +675,16 @@ function parseCodexCandidate(cand) {
         if (o.type === "event_msg" && (o.payload?.type === "user_message" || o.payload?.type === "agent_message")) {
           if (typeof o.payload.message === "string") {
             chunks.push(o.payload.message);
-            if (o.payload.type === "user_message") addSkills(skills, extractPromptSkillNames(o.payload.message, "codex"));
+            if (o.payload.type === "user_message") addSkills(userSkills, extractPromptSkillNames(o.payload.message, "codex"));
           }
         } else if (o.type === "response_item" && o.payload?.type === "message" && (o.payload.role === "user" || o.payload.role === "assistant")) {
           const txt = extractTextBlock(o.payload.content);
           if (txt && !CODEX_BOILERPLATE.test(txt)) {
             chunks.push(txt);
-            if (o.payload.role === "user") addSkills(skills, extractPromptSkillNames(txt, "codex"));
+            if (o.payload.role === "user") addSkills(userSkills, extractPromptSkillNames(txt, "codex"));
           }
         } else if (o.type === "response_item" && o.payload?.type === "function_call") {
-          addSkillFromTool(skills, o.payload.name, o.payload.arguments);
+          addSkillFromTool(agentSkills, o.payload.name, o.payload.arguments);
         }
       }
     } catch { /* ignore */ }
@@ -677,7 +703,7 @@ function parseCodexCandidate(cand) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
-    skills: [...skills],
+    skills: mergeSkillUses(userSkills, agentSkills),
   };
 }
 
@@ -715,7 +741,8 @@ function discoverOpencode(home) {
 function parseOpencodeCandidate(cand, ocDb) {
   const r = cand.row;
   const chunks = [r.title, r.slug];
-  const skills = new Set();
+  const userSkills = new Set();
+  const agentSkills = new Set();
   let firstText = "";
   if (ocDb) {
     try {
@@ -732,9 +759,9 @@ function parseOpencodeCandidate(cand, ocDb) {
         if (p.type === "text" && typeof p.txt === "string" && p.txt.trim()) {
           if (!firstText) firstText = p.txt;
           chunks.push(p.txt);
-          addSkills(skills, extractPromptSkillNames(p.txt, "opencode"));
+          addSkills(userSkills, extractPromptSkillNames(p.txt, "opencode"));
         } else if (p.type === "tool" && p.tool_name) {
-          addSkillFromTool(skills, p.tool_name, p.tool_input);
+          addSkillFromTool(agentSkills, p.tool_name, p.tool_input);
         }
       }
     } catch { /* ignore */ }
@@ -752,7 +779,7 @@ function parseOpencodeCandidate(cand, ocDb) {
     mtime: cand.mtime,
     size: cand.size,
     searchText: capSearchText(chunks),
-    skills: [...skills],
+    skills: mergeSkillUses(userSkills, agentSkills),
   };
 }
 
@@ -808,7 +835,10 @@ export function syncIndex(db, { agent = "all", home = homedir(), budgetMs = Infi
   `);
 
   const delSkills = db.prepare("DELETE FROM skill_uses WHERE session_key = ?");
-  const insSkill = db.prepare("INSERT OR IGNORE INTO skill_uses (session_key, agent, skill_name) VALUES (?, ?, ?)");
+  const insSkill = db.prepare(`
+    INSERT OR IGNORE INTO skill_uses (session_key, agent, skill_name, user_invoked, agent_invoked, used_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
 
   const ocDb = dirty.some((c) => c.agent === "opencode")
     ? openExternalSqlite(join(home, ".local", "share", "opencode", "opencode.db"))
@@ -839,7 +869,11 @@ export function syncIndex(db, { agent = "all", home = homedir(), budgetMs = Infi
       delSkills.run(rec.key);
       if (Array.isArray(rec.skills)) {
         for (const sk of rec.skills) {
-          if (sk) insSkill.run(rec.key, rec.agent, sk);
+          if (!sk) continue;
+          const name = typeof sk === "string" ? sk : sk.name;
+          const user = typeof sk === "string" ? 0 : (sk.user ? 1 : 0);
+          const agent = typeof sk === "string" ? 1 : (sk.agent ? 1 : 0);
+          if (name) insSkill.run(rec.key, rec.agent, name, user, agent, rec.updatedAt || 0);
         }
       }
       indexed++;
@@ -951,7 +985,12 @@ export function querySearchSessions(db, query, { agent = "all", cwd = "", limit 
 
 export function querySkillCounts(db) {
   const rows = db.prepare(`
-    SELECT skill_name, agent, COUNT(*) AS count
+    SELECT skill_name,
+           agent,
+           COUNT(*) AS count,
+           SUM(user_invoked) AS user_count,
+           SUM(agent_invoked) AS agent_count,
+           MAX(used_at) AS last_used_at
     FROM skill_uses
     GROUP BY skill_name, agent
   `).all();
@@ -960,9 +999,25 @@ export function querySkillCounts(db) {
     const name = String(r.skill_name || "").toLowerCase();
     if (!name) continue;
     const n = Number(r.count) || 0;
-    if (!counts[name]) counts[name] = { total: 0, byAgent: {} };
+    const u = Number(r.user_count) || 0;
+    const a = Number(r.agent_count) || 0;
+    const lastUsedAt = Number(r.last_used_at) || 0;
+    if (!counts[name]) {
+      counts[name] = {
+        total: 0,
+        userTotal: 0,
+        agentTotal: 0,
+        lastUsedAt: 0,
+        byAgent: {},
+        byAgentDetail: {},
+      };
+    }
     counts[name].byAgent[r.agent] = n;
+    counts[name].byAgentDetail[r.agent] = { total: n, user: u, agent: a, lastUsedAt };
     counts[name].total += n;
+    counts[name].userTotal += u;
+    counts[name].agentTotal += a;
+    if (lastUsedAt > counts[name].lastUsedAt) counts[name].lastUsedAt = lastUsedAt;
   }
   const staleRow = db.prepare("SELECT COUNT(*) AS stale FROM sessions WHERE file_mtime = 0").get();
   return { counts, stale: Number(staleRow?.stale) || 0 };

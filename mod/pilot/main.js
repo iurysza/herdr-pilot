@@ -8,6 +8,7 @@ import {
   focused,
   agents,
   panes,
+  spaces,
   terminals,
   exec,
   hc,
@@ -22,6 +23,7 @@ import {
 } from "herdr";
 import {
   AGENTS,
+  SKILL_SORTS,
   adapterFor,
   baseName,
   buildHomeSections,
@@ -33,6 +35,7 @@ import {
   formatRelativeAge,
   layoutStrip,
   parseSkillFrontmatter,
+  parseTerminalAddress,
   resumeArgv,
   sameCwd,
   splitHighlightSegments,
@@ -40,19 +43,21 @@ import {
 } from "./model.js";
 
 const MOD = "mods/pilot";
-const SKILL_ROW_H = 44;
+const SKILL_ROW_H = 34;
 const SESSION_ROW_H = 46;
 const SKILL_LIST_H = 340;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
 
-// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Esc work while the search box is focused.
+// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+S / Esc work while the search box is focused.
 const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch > Input" },
+  { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch > Input" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch > Input" },
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
+  { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotDetail" },
 ];
@@ -151,6 +156,7 @@ export default class Pilot extends View {
     this.detailCursor = 0;
     this.detailRev = 0;
     this.skillBodyCache = new Map();
+    this.skillSort = "category";
     this.sessions = [];
     this.loadingSessions = false;
     this.searchingSessions = false;
@@ -166,19 +172,24 @@ export default class Pilot extends View {
     this.acting = false;
     this.lastBackAt = 0;
     this.lastTabAt = 0;
+    this.lastSortAt = 0;
 
     // Capture the focused terminal target once when the popup opens.
     const f = focused();
     const allAgents = agents();
     const allPanes = panes();
     const allTerminals = terminals();
+    const allSpaces = spaces();
     const targetTerminal = f?.shown || f?.terminal || null;
+    const spaceEntry = allSpaces.find((s) => s.id === f?.space);
+    const parsedTerm = parseTerminalAddress(targetTerminal);
     const paneEntry = allPanes.find((p) => p.pane === f?.pane) || allPanes.find((p) => p.terminal === targetTerminal);
     const agentEntry = allAgents.find((a) => a.address === targetTerminal) || allAgents.find((a) => a.pane === f?.pane);
     const termEntry = allTerminals.find((t) => t.address === targetTerminal);
 
     this.target = {
       terminal: targetTerminal,
+      machine: spaceEntry?.machine ?? parsedTerm.machine ?? null,
       pane: f?.pane ?? paneEntry?.pane ?? null,
       cwd: f?.cwd ?? paneEntry?.cwd ?? termEntry?.cwd ?? "",
       agent: detectAgent(termEntry ?? null, agentEntry ?? paneEntry ?? null),
@@ -317,14 +328,52 @@ export default class Pilot extends View {
   skillUsageFor(skillName) {
     const entry = this.skillUsage?.[String(skillName || "").toLowerCase()] ?? null;
     const total = Number(entry?.total) || 0;
+    const userTotal = Number(entry?.userTotal) || 0;
+    const agentTotal = Number(entry?.agentTotal) || 0;
+    const lastUsedAt = Number(entry?.lastUsedAt) || 0;
     const byAgent = entry?.byAgent && typeof entry.byAgent === "object" ? entry.byAgent : {};
+    const byAgentDetail = entry?.byAgentDetail && typeof entry.byAgentDetail === "object" ? entry.byAgentDetail : {};
     const agent = this.target.agent;
-    const harnessCount = agent && agent !== "shell" ? (Number(byAgent[agent]) || 0) : total;
+    const isRealHarness = Boolean(agent && agent !== "shell");
+    const harnessDetail = isRealHarness ? (byAgentDetail[agent] ?? null) : null;
+    const harnessCount = isRealHarness ? (Number(byAgent[agent]) || 0) : total;
+    const harnessUser = isRealHarness ? (Number(harnessDetail?.user) || 0) : userTotal;
+    const harnessAgent = isRealHarness ? (Number(harnessDetail?.agent) || 0) : agentTotal;
+    const harnessLastUsedAt = isRealHarness ? (Number(harnessDetail?.lastUsedAt) || 0) : lastUsedAt;
     const breakdown = Object.entries(byAgent)
       .filter(([, n]) => Number(n) > 0)
-      .map(([id, n]) => ({ id, label: AGENTS[id]?.label ?? id, count: Number(n) }))
+      .map(([id, n]) => ({
+        id,
+        label: AGENTS[id]?.label ?? id,
+        count: Number(n),
+        user: Number(byAgentDetail[id]?.user) || 0,
+        agent: Number(byAgentDetail[id]?.agent) || 0,
+        lastUsedAt: Number(byAgentDetail[id]?.lastUsedAt) || 0,
+      }))
       .sort((a, b) => (a.id === agent ? -1 : b.id === agent ? 1 : b.count - a.count || a.label.localeCompare(b.label)));
-    return { harnessCount, total, byAgent, breakdown };
+    return {
+      harnessCount,
+      harnessUser,
+      harnessAgent,
+      harnessLastUsedAt,
+      total,
+      userTotal,
+      agentTotal,
+      lastUsedAt,
+      byAgent,
+      breakdown,
+    };
+  }
+
+  cycleSkillSort(cx) {
+    const now = Date.now();
+    if (now - this.lastSortAt < 50) return;
+    this.lastSortAt = now;
+    const idx = Math.max(0, SKILL_SORTS.findIndex((s) => s.id === this.skillSort));
+    this.skillSort = SKILL_SORTS[(idx + 1) % SKILL_SORTS.length].id;
+    this.skillIndex = 0;
+    this.skillScrollTop = 0;
+    cx.notify();
   }
 
   close() {
@@ -687,6 +736,7 @@ export default class Pilot extends View {
     const bridge = `${this.scriptsDir()}/plannotator-bridge.mjs`;
     const args = [bridge, kind, "--terminal", this.target.terminal];
     if (this.target.cwd) args.push("--cwd", this.target.cwd);
+    if (this.target.machine) args.push("--machine", this.target.machine);
 
     cx.spawn(async () => {
       try {
@@ -751,10 +801,11 @@ export default class Pilot extends View {
       }
       const extra = ["--cwd", cwd];
       if (this.target.terminal) extra.push("--terminal", this.target.terminal);
+      if (this.target.machine) extra.push("--machine", this.target.machine);
       if (act.diffType) extra.push("--diff-type", act.diffType);
       this.launchDetachedBridge("review", extra, {
         title: "Opening Plannotator Review",
-        body: `${baseName(cwd)}${act.diffType ? ` (${act.diffType})` : ""}`,
+        body: `${baseName(cwd)}${this.target.machine ? ` on ${this.target.machine}` : ""}${act.diffType ? ` (${act.diffType})` : ""}`,
         level: "info",
       });
       return;
@@ -767,9 +818,10 @@ export default class Pilot extends View {
       }
       const extra = ["--terminal", this.target.terminal];
       if (this.target.cwd) extra.push("--cwd", this.target.cwd);
+      if (this.target.machine) extra.push("--machine", this.target.machine);
       this.launchDetachedBridge("annotate-last", extra, {
         title: "Opening Plannotator",
-        body: `Annotating last ${AGENTS[this.target.agent]?.label ?? "agent"} response`,
+        body: `Annotating last ${AGENTS[this.target.agent]?.label ?? "agent"} response${this.target.machine ? ` (${this.target.machine})` : ""}`,
         level: "info",
       });
       return;
@@ -792,7 +844,7 @@ export default class Pilot extends View {
   }
 
   filteredSkills() {
-    return filterSkills(this.skills, this.query, this.categoryId);
+    return filterSkills(this.skills, this.query, this.categoryId, this.skillSort, this.skillUsage, this.target.agent);
   }
 
   ensureSkillVisible(index, count) {
@@ -970,6 +1022,11 @@ export default class Pilot extends View {
       this.pickCurrentSkill("edit", cx);
       return;
     }
+    if (e.key === "s" && e.modifiers.control) {
+      cx.stop_propagation();
+      this.cycleSkillSort(cx);
+      return;
+    }
     if (e.key === "o" && e.modifiers.control) {
       cx.stop_propagation();
       this.pickCurrentSkill("files", cx);
@@ -1137,6 +1194,19 @@ export default class Pilot extends View {
           .gap(8)
           .items_center()
           .flex_none()
+          .when(Boolean(this.target.machine), (el) =>
+            el.child(
+              div()
+                .px(6)
+                .py(2)
+                .rounded(4)
+                .bg(alpha(t.accent, "18"))
+                .text_size(10)
+                .font_medium()
+                .text_color(t.accent)
+                .child(this.target.machine),
+            ),
+          )
           .when(Boolean(folder), (el) =>
             el.child(
               h_flex()
@@ -1383,18 +1453,30 @@ export default class Pilot extends View {
       const sk = list[i];
       const active = i === this.skillIndex;
       const usage = this.skillUsageFor(sk.name);
+      let rowStat = "";
+      let rowStatBright = false;
+      if (this.skillSort === "recent" && usage.lastUsedAt > 0) {
+        rowStat = formatRelativeAge(usage.lastUsedAt);
+        rowStatBright = usage.harnessCount > 0;
+      } else if (usage.harnessCount > 0) {
+        rowStat = `${usage.harnessCount}×`;
+        rowStatBright = true;
+      } else if (usage.total > 0 && this.skillSort === "uses") {
+        rowStat = `${usage.total}×`;
+      }
+
       rows.push(
-        v_flex()
+        h_flex()
           .id(`skill-row-${sk.name}`)
           .absolute()
           .left(6)
           .right(6)
           .top(i * SKILL_ROW_H - top)
           .h(SKILL_ROW_H - 2)
-          .px(8)
-          .py(4)
+          .px(10)
+          .gap(6)
           .rounded(6)
-          .justify_center()
+          .items_center()
           .cursor_pointer()
           .when(active, (el) => el.bg(t.selected))
           .on_hover((over, cx) => {
@@ -1408,67 +1490,53 @@ export default class Pilot extends View {
             this.pickCurrentSkill("detail", cx);
           })
           .child(
-            h_flex()
-              .gap(5)
-              .items_center()
-              .min_w(0)
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .truncate()
-                  .text_size(12.5)
-                  .font_medium()
-                  .text_color(active ? t.foreground : alpha(t.foreground, "e0"))
-                  .child(sk.name),
-              )
-              .when(sk.scope === "project", (el) =>
-                el.child(
-                  div()
-                    .px(5)
-                    .py(1)
-                    .flex_none()
-                    .rounded(4)
-                    .bg(alpha(t.accent, "20"))
-                    .text_size(9.5)
-                    .font_semibold()
-                    .text_color(t.accent)
-                    .child("local"),
-                ),
-              )
-              .when(Boolean(sk.userOnly), (el) =>
-                el.child(
-                  div()
-                    .px(4)
-                    .py(1)
-                    .flex_none()
-                    .rounded(4)
-                    .bg(alpha(t.foreground, "0c"))
-                    .text_size(9.5)
-                    .font_medium()
-                    .text_color(t.muted)
-                    .child("user"),
-                ),
-              )
-              .when(usage.harnessCount > 0, (el) =>
-                el.child(
-                  mono(
-                    div()
-                      .flex_none()
-                      .text_size(10.5)
-                      .text_color(active ? t.muted : t.dim)
-                      .child(`${usage.harnessCount}×`),
-                  ),
-                ),
-              ),
-          )
-          .child(
             div()
+              .flex_1()
               .min_w(0)
               .truncate()
-              .text_size(11)
-              .text_color(t.dim)
-              .child(sk.description || sk.categoryLabel),
+              .text_size(12.5)
+              .when(active, (el) => el.font_medium().text_color(t.foreground))
+              .when(!active, (el) => el.text_color(alpha(t.foreground, "d8")))
+              .child(sk.name),
+          )
+          .when(sk.scope === "project", (el) =>
+            el.child(
+              div()
+                .px(5)
+                .py(1)
+                .flex_none()
+                .rounded(4)
+                .bg(alpha(t.accent, "20"))
+                .text_size(9.5)
+                .font_semibold()
+                .text_color(t.accent)
+                .child("local"),
+            ),
+          )
+          .when(Boolean(sk.userOnly), (el) =>
+            el.child(
+              div()
+                .px(4)
+                .py(1)
+                .flex_none()
+                .rounded(4)
+                .bg(alpha(t.foreground, "0c"))
+                .text_size(9.5)
+                .font_medium()
+                .text_color(t.muted)
+                .child("user"),
+            ),
+          )
+          .when(Boolean(rowStat), (el) =>
+            el.child(
+              mono(
+                div()
+                  .flex_none()
+                  .text_size(10.5)
+                  .text_color(rowStatBright ? (active ? t.foreground : t.muted) : t.dim)
+                  .child(rowStat),
+              ),
+            ),
           ),
       );
     }
@@ -1492,38 +1560,69 @@ export default class Pilot extends View {
       .children(rows);
   }
 
+  renderStatCell(t, label, value, sub = "", valueColor = null) {
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(2)
+      .child(
+        div()
+          .text_size(10)
+          .text_color(t.dim)
+          .child(label),
+      )
+      .child(
+        h_flex()
+          .gap(5)
+          .items_baseline()
+          .min_w(0)
+          .child(
+            div()
+              .flex_none()
+              .text_size(13)
+              .font_medium()
+              .text_color(valueColor ?? t.foreground)
+              .child(value),
+          )
+          .when(Boolean(sub), (el) =>
+            el.child(
+              div()
+                .min_w(0)
+                .truncate()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child(sub),
+            ),
+          ),
+      );
+  }
+
+  formatLastUsed(ts) {
+    if (ts > 0) {
+      const age = formatRelativeAge(ts);
+      return age === "now" ? "Just now" : `${age} ago`;
+    }
+    return this.indexingSkillUsage ? "Indexing…" : "Never";
+  }
+
   renderSkillMetaRow(t, skill, detailed = false) {
     const usage = this.skillUsageFor(skill.name);
     const harnessLabel = AGENTS[this.target.agent]?.label ?? "this harness";
     const isRealHarness = this.target.agent && this.target.agent !== "shell";
 
-    let usageLabel = "";
-    if (detailed) {
-      if (usage.breakdown.length > 0) {
-        usageLabel = usage.breakdown.map((b) => `${b.count}× ${b.label}`).join(" · ");
-      } else if (this.indexingSkillUsage) {
-        usageLabel = "Indexing usage…";
-      } else {
-        usageLabel = isRealHarness ? `0× in ${harnessLabel}` : "Not activated yet";
-      }
-    } else if (isRealHarness) {
-      if (usage.harnessCount > 0) {
-        usageLabel = usage.total > usage.harnessCount
-          ? `${usage.harnessCount}× in ${harnessLabel} · ${usage.total}× total`
-          : `${usage.harnessCount}× in ${harnessLabel}`;
-      } else if (usage.total > 0) {
-        usageLabel = `0× in ${harnessLabel} · ${usage.total}× total`;
-      } else if (this.indexingSkillUsage) {
-        usageLabel = "Indexing usage…";
-      } else {
-        usageLabel = `0× in ${harnessLabel}`;
-      }
-    } else if (usage.total > 0) {
-      usageLabel = `${usage.total}× total`;
+    let summary = "";
+    if (usage.total > 0) {
+      const parts = [
+        `${usage.total}× total`,
+        `${usage.userTotal} user`,
+        `${usage.agentTotal} agent`,
+        `last ${this.formatLastUsed(usage.lastUsedAt).toLowerCase()}`,
+      ];
+      summary = parts.join(" · ");
     } else if (this.indexingSkillUsage) {
-      usageLabel = "Indexing usage…";
+      summary = "Indexing usage…";
     } else {
-      usageLabel = "0× used";
+      summary = isRealHarness ? `0× in ${harnessLabel}` : "Not activated yet";
     }
 
     return h_flex()
@@ -1542,13 +1641,31 @@ export default class Pilot extends View {
           .text_color(skill.userOnly ? t.accent : t.muted)
           .child(skill.userOnly ? "User only" : "Agent + user"),
       )
+      .when(detailed && usage.breakdown.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .flex_none()
+            .children(
+              usage.breakdown.slice(0, 4).map((b) =>
+                h_flex()
+                  .gap(3)
+                  .items_center()
+                  .flex_none()
+                  .child(renderHarnessMark(null, b.id, 11, t.muted))
+                  .child(mono(div().text_size(10.5).text_color(t.muted).child(`${b.count}×`))),
+              ),
+            ),
+        ),
+      )
       .child(
         div()
           .min_w(0)
           .truncate()
           .text_size(11)
-          .text_color(usage.harnessCount > 0 || usage.total > 0 ? t.muted : t.dim)
-          .child(usageLabel),
+          .text_color(usage.total > 0 ? t.muted : t.dim)
+          .child(summary),
       );
   }
 
@@ -1562,10 +1679,23 @@ export default class Pilot extends View {
         .justify_center()
         .text_size(12)
         .text_color(t.dim)
-        .child("Select a skill to preview");
+        .child("Select a skill to inspect");
     }
 
     const shortPath = skill.path.replace(/^\/Users\/[^/]+/, "~");
+    const usage = this.skillUsageFor(skill.name);
+    const isRealHarness = Boolean(this.target.agent && this.target.agent !== "shell");
+    const harnessLabel = AGENTS[this.target.agent]?.label ?? "Harness";
+    const activeLastTs = isRealHarness && usage.harnessLastUsedAt > 0 ? usage.harnessLastUsedAt : usage.lastUsedAt;
+    const lastUsedSub = isRealHarness && usage.harnessLastUsedAt > 0 && usage.lastUsedAt > usage.harnessLastUsedAt
+      ? `(${formatRelativeAge(usage.lastUsedAt)} overall)`
+      : "";
+    const userSub = isRealHarness && usage.harnessCount > 0 && usage.total !== usage.harnessCount
+      ? `${usage.harnessUser} in ${harnessLabel}`
+      : "";
+    const agentSub = isRealHarness && usage.harnessCount > 0 && usage.total !== usage.harnessCount
+      ? `${usage.harnessAgent} in ${harnessLabel}`
+      : "";
 
     return v_flex()
       .flex_1()
@@ -1573,42 +1703,57 @@ export default class Pilot extends View {
       .h(SKILL_LIST_H)
       .px(16)
       .py(12)
-      .gap(8)
+      .gap(10)
       .overflow_hidden()
       .child(
         v_flex()
           .flex_none()
-          .gap(5)
+          .gap(6)
           .child(
             h_flex()
-              .gap(6)
+              .gap(8)
               .items_center()
+              .justify_between()
               .min_w(0)
               .child(
-                div()
+                h_flex()
+                  .gap(6)
+                  .items_center()
                   .min_w(0)
-                  .truncate()
-                  .text_size(15)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(skill.name),
+                  .child(
+                    div()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(15.5)
+                      .font_semibold()
+                      .text_color(t.foreground)
+                      .child(skill.name),
+                  )
+                  .when(skill.scope === "project", (el) =>
+                    el.child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .flex_none()
+                        .rounded(4)
+                        .bg(alpha(t.accent, "20"))
+                        .text_size(9.5)
+                        .font_semibold()
+                        .text_color(t.accent)
+                        .child("local"),
+                    ),
+                  ),
               )
-              .when(skill.scope === "project", (el) =>
+              .when(Boolean(skill.categoryLabel), (el) =>
                 el.child(
                   div()
-                    .px(5)
-                    .py(1)
                     .flex_none()
-                    .rounded(4)
-                    .bg(alpha(t.accent, "20"))
-                    .text_size(9.5)
-                    .font_semibold()
-                    .text_color(t.accent)
-                    .child("local"),
+                    .text_size(10.5)
+                    .text_color(t.dim)
+                    .child(skill.categoryLabel),
                 ),
               ),
           )
-          .child(this.renderSkillMetaRow(t, skill, false))
           .when(Boolean(skill.description), (el) =>
             el.child(
               div()
@@ -1619,33 +1764,135 @@ export default class Pilot extends View {
             ),
           ),
       )
-      .when(Boolean(skill.preview), (el) =>
-        el
-          .child(div().h(1).w_full().flex_none().bg(alpha(t.foreground, "0d")))
+      .child(
+        v_flex()
+          .flex_none()
+          .p(12)
+          .gap(10)
+          .rounded(10)
+          .bg(alpha(t.foreground, "04"))
+          .border_1()
+          .border_color(alpha(t.foreground, "0e"))
           .child(
-            div()
-              .id(`skill-preview-scroll-${skill.name}`)
-              .flex_1()
-              .min_h(0)
-              .overflow_y_scrollbar()
-              .pr(4)
+            h_flex()
+              .gap(12)
               .child(
-                TextView.markdown(`skill-preview-md-${skill.name}`, skill.preview)
-                  .selectable(true)
-                  .scrollable(false)
-                  .raw_html(false)
-                  .text_size(12.5),
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(3)
+                  .child(div().text_size(10).text_color(t.dim).child("Invocation"))
+                  .child(
+                    h_flex()
+                      .child(
+                        div()
+                          .px(6)
+                          .py(1)
+                          .flex_none()
+                          .rounded(4)
+                          .bg(skill.userOnly ? alpha(t.accent, "1c") : alpha(t.foreground, "0c"))
+                          .text_size(10.5)
+                          .font_medium()
+                          .text_color(skill.userOnly ? t.accent : t.foreground)
+                          .child(skill.userOnly ? "User only" : "Agent + user"),
+                      ),
+                  ),
+              )
+              .child(
+                this.renderStatCell(
+                  t,
+                  "Last used",
+                  this.formatLastUsed(activeLastTs),
+                  lastUsedSub,
+                  activeLastTs > 0 ? t.foreground : t.dim,
+                ),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(12)
+              .child(
+                this.renderStatCell(
+                  t,
+                  isRealHarness ? `Uses in ${harnessLabel}` : "Uses",
+                  `${usage.harnessCount}×`,
+                  isRealHarness && usage.total > usage.harnessCount ? `of ${usage.total}× total` : "",
+                  usage.harnessCount > 0 ? t.foreground : t.dim,
+                ),
+              )
+              .child(
+                this.renderStatCell(
+                  t,
+                  "Total uses",
+                  `${usage.total}×`,
+                  usage.breakdown.length > 1 ? `across ${usage.breakdown.length} harnesses` : "",
+                  usage.total > 0 ? t.foreground : t.dim,
+                ),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(12)
+              .child(
+                this.renderStatCell(
+                  t,
+                  "User invocations",
+                  `${usage.userTotal}×`,
+                  userSub,
+                  usage.userTotal > 0 ? t.foreground : t.dim,
+                ),
+              )
+              .child(
+                this.renderStatCell(
+                  t,
+                  "Agent invocations",
+                  `${usage.agentTotal}×`,
+                  agentSub,
+                  usage.agentTotal > 0 ? t.foreground : t.dim,
+                ),
+              ),
+          )
+          .when(usage.breakdown.length > 0, (el) =>
+            el
+              .child(div().h(1).w_full().bg(alpha(t.foreground, "0c")))
+              .child(
+                h_flex()
+                  .gap(10)
+                  .items_center()
+                  .children(
+                    usage.breakdown.slice(0, 5).map((b) =>
+                      h_flex()
+                        .gap(4)
+                        .items_center()
+                        .flex_none()
+                        .child(renderHarnessMark(null, b.id, 12, b.id === this.target.agent ? t.foreground : t.muted))
+                        .child(
+                          div()
+                            .text_size(11)
+                            .text_color(b.id === this.target.agent ? t.foreground : t.muted)
+                            .child(`${b.label}`),
+                        )
+                        .child(
+                          mono(
+                            div()
+                              .text_size(10.5)
+                              .text_color(t.dim)
+                              .child(`${b.count}×`),
+                          ),
+                        ),
+                    ),
+                  ),
               ),
           ),
       )
-      .when(!skill.preview, (el) => el.child(div().flex_1().min_h(0)))
+      .child(div().flex_1().min_h(0))
       .child(
         h_flex()
           .flex_none()
           .items_center()
           .justify_between()
           .gap(8)
-          .pt(4)
+          .pt(6)
           .border_t(1)
           .border_color(alpha(t.foreground, "0c"))
           .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath)))
@@ -1654,6 +1901,25 @@ export default class Pilot extends View {
               .gap(6)
               .flex_none()
               .items_center()
+              .child(
+                div()
+                  .id("read-skill-btn")
+                  .px(8)
+                  .py(3)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.solid)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.enterSkillDetail(skill, cx);
+                  })
+                  .child("Read"),
+              )
               .child(
                 div()
                   .id("edit-skill-btn")
@@ -1894,6 +2160,7 @@ export default class Pilot extends View {
     if (this.skillIndex >= list.length) this.skillIndex = Math.max(0, list.length - 1);
     const activeSkill = list[this.skillIndex] ?? null;
     const catBar = this.renderCategoryBar(t);
+    const activeSort = SKILL_SORTS.find((s) => s.id === this.skillSort) ?? SKILL_SORTS[0];
 
     return v_flex()
       .flex_1()
@@ -1906,6 +2173,10 @@ export default class Pilot extends View {
       .on_action("pilot_tab_prev", (_e, cx) => {
         cx.stop_propagation();
         this.stepTab(-1, cx);
+      })
+      .on_action("pilot_sort_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.cycleSkillSort(cx);
       })
       .on_action("pilot_back", (_e, cx) => {
         cx.stop_propagation();
@@ -1923,6 +2194,29 @@ export default class Pilot extends View {
           .border_color(alpha(t.foreground, "10"))
           .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
           .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(
+            h_flex()
+              .id("skill-sort-pill")
+              .h(22)
+              .px(8)
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .bg(alpha(t.foreground, "0a"))
+              .border_1()
+              .border_color(alpha(t.foreground, "12"))
+              .cursor_pointer()
+              .text_size(10.5)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.cycleSkillSort(cx);
+                this.input.focus();
+              })
+              .child(div().text_color(t.dim).child("Sort:"))
+              .child(div().font_medium().text_color(t.foreground).child(activeSort.label)),
+          )
           .child(
             div()
               .flex_none()
@@ -2327,10 +2621,9 @@ export default class Pilot extends View {
     const hints =
       this.mode === "picker"
         ? [
-            ["↵", "details"],
+            ["↵", "read"],
             ["⌘ ↵", "send"],
-            ["⇧ ↵", "edit"],
-            ["⌃ o", "open"],
+            ["⌃ s", "sort"],
             ["tab", "category"],
             ["esc", "back"],
           ]

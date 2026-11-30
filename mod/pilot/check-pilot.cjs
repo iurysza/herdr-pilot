@@ -379,9 +379,17 @@ async function main() {
       try {
         index.syncIndex(db, { home: root, agent: "all" });
         const { counts } = index.querySkillCounts(db);
-        assert.deepEqual(counts.writing, { total: 2, byAgent: { pi: 1, claude: 1 } });
-        assert.deepEqual(counts.bro, { total: 1, byAgent: { pi: 1 } });
-        assert.deepEqual(counts["git-worktrees"], { total: 1, byAgent: { claude: 1 } });
+        assert.equal(counts.writing.total, 2);
+        assert.equal(counts.writing.userTotal, 0);
+        assert.equal(counts.writing.agentTotal, 2);
+        assert.deepEqual(counts.writing.byAgent, { pi: 1, claude: 1 });
+        assert.ok(counts.writing.lastUsedAt > 0);
+        assert.equal(counts.bro.total, 1);
+        assert.equal(counts.bro.userTotal, 1);
+        assert.equal(counts.bro.agentTotal, 0);
+        assert.deepEqual(counts.bro.byAgent, { pi: 1 });
+        assert.equal(counts["git-worktrees"].total, 1);
+        assert.equal(counts["git-worktrees"].agentTotal, 1);
         assert.equal(counts["ignored-edit"], undefined, "write tool on SKILL.md does not count as activation");
       } finally {
         db.close();
@@ -389,6 +397,34 @@ async function main() {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("parseTerminalAddress and sortSkills order by uses, recency, name, and category", () => {
+    assert.deepEqual(model.parseTerminalAddress("work-herdr/t101"), {
+      machine: "work-herdr",
+      localId: "t101",
+      address: "work-herdr/t101",
+    });
+    assert.deepEqual(model.parseTerminalAddress("t101"), {
+      machine: null,
+      localId: "t101",
+      address: "t101",
+    });
+
+    const skills = [
+      { name: "zeta", categoryOrder: 0, scope: "global" },
+      { name: "alpha", categoryOrder: 2, scope: "global" },
+      { name: "beta", categoryOrder: 1, scope: "global" },
+    ];
+    const usage = {
+      zeta: { total: 1, lastUsedAt: 300, byAgent: { pi: 1 } },
+      alpha: { total: 10, lastUsedAt: 100, byAgent: { pi: 2 } },
+      beta: { total: 5, lastUsedAt: 200, byAgent: { pi: 5 } },
+    };
+    assert.deepEqual(model.sortSkills(skills, "category", usage, "pi").map((s) => s.name), ["zeta", "beta", "alpha"]);
+    assert.deepEqual(model.sortSkills(skills, "uses", usage, "pi").map((s) => s.name), ["beta", "alpha", "zeta"]);
+    assert.deepEqual(model.sortSkills(skills, "recent", usage, "pi").map((s) => s.name), ["zeta", "beta", "alpha"]);
+    assert.deepEqual(model.sortSkills(skills, "name", usage, "pi").map((s) => s.name), ["alpha", "beta", "zeta"]);
   });
 
   console.log(`All ${passed} checks passed.`);

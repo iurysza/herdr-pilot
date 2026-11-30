@@ -6,8 +6,9 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { AGENTS, isTerminalEditor, parseEditorCommand, parsePlannotatorOutput } from "./model.js";
+import { AGENTS, isTerminalEditor, parseEditorCommand, parsePlannotatorOutput, parseTerminalAddress } from "./model.js";
 import { readLastAssistantFromSession, resolveTerminalSession } from "./session-extract.mjs";
 
 const LOG = "/tmp/pilot.log";
@@ -53,22 +54,86 @@ function sendToTerminal(terminal, message) {
   return true;
 }
 
+function localSafeCwd(cwd) {
+  return cwd && existsSync(cwd) ? cwd : homedir();
+}
+
+function fetchRemoteGitDiff(machine, cwd, diffType) {
+  let script;
+  if (diffType === "last-commit") {
+    script = "git diff HEAD~1..HEAD";
+  } else if (diffType === "staged") {
+    script = "git diff --cached";
+  } else if (diffType === "unstaged") {
+    script = "git diff";
+  } else if (diffType === "branch" || diffType === "merge-base") {
+    script = [
+      'base=""',
+      'for ref in origin/main origin/master main master; do',
+      '  if git rev-parse --verify --quiet "$ref" >/dev/null; then',
+      '    base=$(git merge-base "$ref" HEAD 2>/dev/null || true)',
+      '    [ -n "$base" ] && break',
+      "  fi",
+      "done",
+      'if [ -n "$base" ]; then git diff "$base"...HEAD; else git diff HEAD 2>/dev/null || git diff; fi',
+    ].join("\n");
+  } else {
+    script = "git diff HEAD 2>/dev/null || git diff";
+  }
+  const r = spawnSync("hc", ["exec", "--on", machine, "--cwd", cwd, "--", "sh", "-c", script], {
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (r.status !== 0) {
+    throw new Error(`Remote git diff failed on ${machine}: ${(r.stderr || `exit ${r.status}`).trim()}`);
+  }
+  return r.stdout || "";
+}
+
 function runReview(args) {
   const cwd = args.cwd || process.cwd();
   const terminal = args.terminal || "";
+  const machine = args.machine || parseTerminalAddress(terminal).machine;
   const diffType = args["diff-type"] || "";
-  const title = args.title || `${basename(cwd)} · Code Review`;
+  const title = args.title || `${basename(cwd)}${machine ? ` (${machine})` : ""} · Code Review`;
 
-  const cliArgs = ["review", "--json", "--title", title];
-  if (diffType) cliArgs.push("--diff-type", diffType);
-  cliArgs.push(cwd);
+  let res;
+  if (machine) {
+    let patch = "";
+    try {
+      patch = fetchRemoteGitDiff(machine, cwd, diffType);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`remote review diff failed (${machine}:${cwd}): ${msg}`);
+      notifyMac("Plannotator Review", msg);
+      process.exit(1);
+    }
+    if (!patch.trim()) {
+      const msg = `No git diff changes in ${basename(cwd)} on ${machine}.`;
+      log(`remote review empty diff (${machine}:${cwd})`);
+      notifyMac("Plannotator Review", msg);
+      return;
+    }
+    const cliArgs = ["review", "--patch-file", "-", "--json", "--title", title];
+    log(`start remote review: plannotator ${cliArgs.join(" ")} (${patch.length} bytes from ${machine}:${cwd}, terminal=${terminal})`);
+    res = spawnSync("plannotator", cliArgs, {
+      cwd: homedir(),
+      input: patch,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } else {
+    const cliArgs = ["review", "--json", "--title", title];
+    if (diffType) cliArgs.push("--diff-type", diffType);
+    cliArgs.push(cwd);
 
-  log(`start: plannotator ${cliArgs.join(" ")} (terminal=${terminal})`);
-  const res = spawnSync("plannotator", cliArgs, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
+    log(`start: plannotator ${cliArgs.join(" ")} (terminal=${terminal})`);
+    res = spawnSync("plannotator", cliArgs, {
+      cwd: localSafeCwd(cwd),
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  }
 
   if (res.error) {
     log(`plannotator review spawn error: ${res.error.message}`);
@@ -102,12 +167,13 @@ function runAnnotateLast(args) {
   }
 
   const agentLabel = AGENTS[session.agent]?.label ?? session.agent;
-  const title = args.title || `${agentLabel} · Last response`;
+  const machine = session.machine || args.machine || parseTerminalAddress(terminal).machine;
+  const title = args.title || `${agentLabel}${machine ? ` (${machine})` : ""} · Last response`;
   const cliArgs = ["annotate-last", "--stdin", "--json", "--title", title];
 
   log(`start: plannotator ${cliArgs.join(" ")} (${text.length} chars from ${session.agent} via ${session.how})`);
   const res = spawnSync("plannotator", cliArgs, {
-    cwd: session.cwd || args.cwd || process.cwd(),
+    cwd: localSafeCwd(session.cwd || args.cwd),
     input: text,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
@@ -139,8 +205,10 @@ function runSaveLast(args) {
   const terminal = args.terminal || "";
   const session = resolveTerminalSession(terminal);
   const text = readLastAssistantFromSession(session);
-  const root = session.cwd || args.cwd || process.cwd();
-  const dir = join(root, "ai-artifacts", "chat");
+  const root = session.cwd || args.cwd || "";
+  const dir = (!session.machine && root && existsSync(root))
+    ? join(root, "ai-artifacts", "chat")
+    : join(homedir(), ".cache", "pilot", "responses");
   mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const filePath = join(dir, `${stamp}-${session.agent}.md`);

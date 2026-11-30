@@ -25,6 +25,15 @@ const BIN_MAP = { ...APP_MAP, agent: "cursor" };
 
 export const baseName = (p) => (p ? String(p).replace(/\/+$/, "").split("/").pop() || "" : "");
 
+export function parseTerminalAddress(terminal) {
+  const raw = String(terminal || "").trim();
+  const slash = raw.indexOf("/");
+  if (slash > 0 && slash < raw.length - 1) {
+    return { machine: raw.slice(0, slash), localId: raw.slice(slash + 1), address: raw };
+  }
+  return { machine: null, localId: raw, address: raw };
+}
+
 export function detectAgent(info, agentEntry = null) {
   if (info?.labels?.["pi.session.file"] || info?.labels?.["pi.session"]?.startsWith("/")) return "pi";
   for (const raw of [info?.status?.app, agentEntry?.app, agentEntry?.program?.key]) {
@@ -382,16 +391,57 @@ export function scoreSkill(skill, rawQuery) {
   return 0;
 }
 
-export function filterSkills(skills, query = "", categoryId = "all") {
+export const SKILL_SORTS = [
+  { id: "category", label: "Category" },
+  { id: "uses", label: "Most used" },
+  { id: "recent", label: "Recent" },
+  { id: "name", label: "A–Z" },
+];
+
+export function sortSkills(skills, sortMode = "category", usageMap = null, activeAgent = "shell") {
+  const list = [...skills];
+  const get = (name) => usageMap?.[String(name || "").toLowerCase()] ?? null;
+  const harnessCount = (entry) => {
+    if (!entry) return 0;
+    if (activeAgent && activeAgent !== "shell") return Number(entry.byAgent?.[activeAgent]) || 0;
+    return Number(entry.total) || 0;
+  };
+  const totalCount = (entry) => Number(entry?.total) || 0;
+  const lastUsed = (entry) => Number(entry?.lastUsedAt) || 0;
+
+  if (sortMode === "name") {
+    return list.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  if (sortMode === "uses") {
+    return list.sort((a, b) => {
+      const ea = get(a.name), eb = get(b.name);
+      return (harnessCount(eb) - harnessCount(ea))
+        || (totalCount(eb) - totalCount(ea))
+        || (lastUsed(eb) - lastUsed(ea))
+        || a.name.localeCompare(b.name);
+    });
+  }
+  if (sortMode === "recent") {
+    return list.sort((a, b) => {
+      const ea = get(a.name), eb = get(b.name);
+      return (lastUsed(eb) - lastUsed(ea))
+        || (totalCount(eb) - totalCount(ea))
+        || a.name.localeCompare(b.name);
+    });
+  }
+  return list.sort((a, b) =>
+    (a.categoryOrder ?? 9999) - (b.categoryOrder ?? 9999)
+    || (a.scope === "project" ? 0 : 1) - (b.scope === "project" ? 0 : 1)
+    || a.name.localeCompare(b.name));
+}
+
+export function filterSkills(skills, query = "", categoryId = "all", sortMode = "category", usageMap = null, activeAgent = "shell") {
   const scoped = categoryId && categoryId !== "all"
     ? skills.filter((s) => s.categoryId === categoryId)
     : skills;
   const q = query.trim();
   if (!q) {
-    return [...scoped].sort((a, b) =>
-      (a.categoryOrder ?? 9999) - (b.categoryOrder ?? 9999)
-      || (a.scope === "project" ? 0 : 1) - (b.scope === "project" ? 0 : 1)
-      || a.name.localeCompare(b.name));
+    return sortSkills(scoped, sortMode, usageMap, activeAgent);
   }
   return scoped
     .map((s) => ({ s, score: scoreSkill(s, q) }))
