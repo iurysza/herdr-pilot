@@ -1,6 +1,6 @@
 // Pilot: fast harness-agnostic chord palette, categorized skill picker, session search, and Plannotator launcher.
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
-import { View, div, image, svg } from "gpui-kit";
+import { Background, View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, ScrollHandle, TextView } from "gpui-base";
 import {
   theme,
@@ -1430,6 +1430,28 @@ export default class Pilot extends View {
                     .child(String(cat.count)),
                 );
             }),
+          )
+          .when(canLeft, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .left(0)
+                .top(0)
+                .bottom(0)
+                .w(28)
+                .bg(Background.linear_gradient(90, t.popover, alpha(t.popover, "00"))),
+            ),
+          )
+          .when(canRight, (el) =>
+            el.child(
+              div()
+                .absolute()
+                .right(0)
+                .top(0)
+                .bottom(0)
+                .w(28)
+                .bg(Background.linear_gradient(270, t.popover, alpha(t.popover, "00"))),
+            ),
           ),
       )
       .when(overflows, (el) => el.child(arrowBtn("cat-next", "›", canRight, 1)));
@@ -2184,6 +2206,9 @@ export default class Pilot extends View {
     const activeSkill = list[this.skillIndex] ?? null;
     const catBar = this.renderCategoryBar(t);
     const activeSort = SKILL_SORTS.find((s) => s.id === this.skillSort) ?? SKILL_SORTS[0];
+    const countDigits = Math.max(2, String(this.skills.length || 0).length);
+    const countLabel = `${String(list.length).padStart(countDigits, " ")} / ${String(this.skills.length).padStart(countDigits, " ")}`;
+    const countWidth = Math.ceil((countDigits * 2 + 3) * 6.8) + 2;
 
     return v_flex()
       .flex_1()
@@ -2221,10 +2246,12 @@ export default class Pilot extends View {
             h_flex()
               .id("skill-sort-pill")
               .h(22)
+              .w(104)
               .px(8)
               .gap(4)
               .flex_none()
               .items_center()
+              .justify_center()
               .rounded(5)
               .bg(alpha(t.foreground, "0a"))
               .border_1()
@@ -2237,15 +2264,20 @@ export default class Pilot extends View {
                 this.cycleSkillSort(cx);
                 this.input.focus();
               })
-              .child(div().text_color(t.dim).child("Sort:"))
-              .child(div().font_medium().text_color(t.foreground).child(activeSort.label)),
+              .child(div().flex_none().text_color(t.dim).child("Sort:"))
+              .child(div().flex_none().font_medium().text_color(t.foreground).child(activeSort.label)),
           )
           .child(
-            div()
-              .flex_none()
-              .text_size(11)
-              .text_color(t.dim)
-              .child(`${list.length} / ${this.skills.length}`),
+            mono(
+              h_flex()
+                .w(countWidth)
+                .flex_none()
+                .justify_end()
+                .whitespace_nowrap()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(countLabel),
+            ),
           ),
       )
       .when(Boolean(catBar), (el) => el.child(catBar))
