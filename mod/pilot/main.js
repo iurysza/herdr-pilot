@@ -50,15 +50,17 @@ const DETAIL_VIEW_H = 424;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
 
-// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+S / Esc work while the search box is focused.
+// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+S / Ctrl+U / Esc work while the search box is focused.
 const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch > Input" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch > Input" },
+  { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch > Input" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch > Input" },
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch" },
+  { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotDetail" },
 ];
@@ -175,7 +177,8 @@ export default class Pilot extends View {
     this.detailCursor = 0;
     this.detailRev = 0;
     this.skillBodyCache = new Map();
-    this.skillSort = "category";
+    this.skillSort = "uses";
+    this.skillUserOnly = false;
     this.sessions = [];
     this.loadingSessions = false;
     this.searchingSessions = false;
@@ -192,6 +195,7 @@ export default class Pilot extends View {
     this.lastBackAt = 0;
     this.lastTabAt = 0;
     this.lastSortAt = 0;
+    this.lastUserFilterAt = 0;
 
     // Capture the focused terminal target once when the popup opens.
     const f = focused();
@@ -393,6 +397,27 @@ export default class Pilot extends View {
     this.skillIndex = 0;
     this.skillScrollTop = 0;
     cx.notify();
+  }
+
+  toggleSkillUserOnly(cx) {
+    const now = Date.now();
+    if (now - this.lastUserFilterAt < 50) return;
+    this.lastUserFilterAt = now;
+    this.skillUserOnly = !this.skillUserOnly;
+    if (this.categoryId !== "all") {
+      const cats = categoriesForSkills(this.activeSkillPool());
+      if (!cats.some((c) => c.id === this.categoryId)) {
+        this.categoryId = "all";
+        this.catManualLeft = null;
+      }
+    }
+    this.skillIndex = 0;
+    this.skillScrollTop = 0;
+    cx.notify();
+  }
+
+  activeSkillPool() {
+    return this.skillUserOnly ? this.skills.filter((s) => Boolean(s.userOnly)) : this.skills;
   }
 
   close() {
@@ -867,7 +892,15 @@ export default class Pilot extends View {
   }
 
   filteredSkills() {
-    return filterSkills(this.skills, this.query, this.categoryId, this.skillSort, this.skillUsage, this.target.agent);
+    return filterSkills(
+      this.skills,
+      this.query,
+      this.categoryId,
+      this.skillSort,
+      this.skillUsage,
+      this.target.agent,
+      this.skillUserOnly,
+    );
   }
 
   ensureSkillVisible(index, count) {
@@ -887,7 +920,7 @@ export default class Pilot extends View {
   }
 
   cycleCategory(delta, cx) {
-    const cats = categoriesForSkills(this.skills);
+    const cats = categoriesForSkills(this.activeSkillPool());
     if (cats.length <= 1) return;
     const idx = Math.max(0, cats.findIndex((c) => c.id === this.categoryId));
     const next = cats[(idx + delta + cats.length) % cats.length];
@@ -1048,6 +1081,11 @@ export default class Pilot extends View {
     if (e.key === "s" && e.modifiers.control) {
       cx.stop_propagation();
       this.cycleSkillSort(cx);
+      return;
+    }
+    if (e.key === "u" && e.modifiers.control) {
+      cx.stop_propagation();
+      this.toggleSkillUserOnly(cx);
       return;
     }
     if (e.key === "o" && e.modifiers.control) {
@@ -1326,7 +1364,7 @@ export default class Pilot extends View {
   }
 
   renderCategoryBar(t) {
-    const cats = categoriesForSkills(this.skills);
+    const cats = categoriesForSkills(this.activeSkillPool());
     if (cats.length <= 2) return null;
 
     const zoom = Number(settings()?.zoom) || 1;
@@ -2204,9 +2242,6 @@ export default class Pilot extends View {
     const activeSkill = list[this.skillIndex] ?? null;
     const catBar = this.renderCategoryBar(t);
     const activeSort = SKILL_SORTS.find((s) => s.id === this.skillSort) ?? SKILL_SORTS[0];
-    const countDigits = Math.max(2, String(this.skills.length || 0).length);
-    const countLabel = `${String(list.length).padStart(countDigits, " ")} / ${String(this.skills.length).padStart(countDigits, " ")}`;
-    const countWidth = Math.ceil((countDigits * 2 + 3) * 6.8) + 2;
 
     return v_flex()
       .flex_1()
@@ -2223,6 +2258,10 @@ export default class Pilot extends View {
       .on_action("pilot_sort_next", (_e, cx) => {
         cx.stop_propagation();
         this.cycleSkillSort(cx);
+      })
+      .on_action("pilot_toggle_user_only", (_e, cx) => {
+        cx.stop_propagation();
+        this.toggleSkillUserOnly(cx);
       })
       .on_action("pilot_back", (_e, cx) => {
         cx.stop_propagation();
@@ -2266,16 +2305,44 @@ export default class Pilot extends View {
               .child(div().flex_none().font_medium().text_color(t.foreground).child(activeSort.label)),
           )
           .child(
-            mono(
-              h_flex()
-                .w(countWidth)
-                .flex_none()
-                .justify_end()
-                .whitespace_nowrap()
-                .text_size(11)
-                .text_color(t.dim)
-                .child(countLabel),
-            ),
+            h_flex()
+              .id("skill-user-only-pill")
+              .h(22)
+              .px(8)
+              .gap(5)
+              .flex_none()
+              .items_center()
+              .rounded(5)
+              .border_1()
+              .cursor_pointer()
+              .text_size(10.5)
+              .font_medium()
+              .when(this.skillUserOnly, (el) =>
+                el
+                  .bg(alpha(t.accent, "22"))
+                  .border_color(alpha(t.accent, "55"))
+                  .text_color(t.accent),
+              )
+              .when(!this.skillUserOnly, (el) =>
+                el
+                  .bg(alpha(t.foreground, "0a"))
+                  .border_color(alpha(t.foreground, "12"))
+                  .text_color(t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground)),
+              )
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.toggleSkillUserOnly(cx);
+                this.input.focus();
+              })
+              .child(
+                div()
+                  .size(6)
+                  .flex_none()
+                  .rounded_full()
+                  .bg(this.skillUserOnly ? t.accent : alpha(t.dim, "80")),
+              )
+              .child("User only"),
           ),
       )
       .when(Boolean(catBar), (el) => el.child(catBar))
@@ -2677,6 +2744,7 @@ export default class Pilot extends View {
             ["↵", "read"],
             ["⌘ ↵", "send"],
             ["⌃ s", "sort"],
+            ["⌃ u", "user only"],
             ["tab", "category"],
             ["esc", "back"],
           ]

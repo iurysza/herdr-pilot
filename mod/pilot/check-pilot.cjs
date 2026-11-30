@@ -412,9 +412,9 @@ async function main() {
     });
 
     const skills = [
-      { name: "zeta", categoryOrder: 0, scope: "global" },
-      { name: "alpha", categoryOrder: 2, scope: "global" },
-      { name: "beta", categoryOrder: 1, scope: "global" },
+      { name: "zeta", categoryOrder: 0, scope: "global", userOnly: false },
+      { name: "alpha", categoryOrder: 2, scope: "global", userOnly: true },
+      { name: "beta", categoryOrder: 1, scope: "global", userOnly: false },
     ];
     const usage = {
       zeta: { total: 1, lastUsedAt: 300, byAgent: { pi: 1 } },
@@ -425,6 +425,7 @@ async function main() {
     assert.deepEqual(model.sortSkills(skills, "uses", usage, "pi").map((s) => s.name), ["beta", "alpha", "zeta"]);
     assert.deepEqual(model.sortSkills(skills, "recent", usage, "pi").map((s) => s.name), ["zeta", "beta", "alpha"]);
     assert.deepEqual(model.sortSkills(skills, "name", usage, "pi").map((s) => s.name), ["alpha", "beta", "zeta"]);
+    assert.deepEqual(model.filterSkills(skills, "", "all", "uses", usage, "pi", true).map((s) => s.name), ["alpha"]);
   });
 
   console.log(`All ${passed} checks passed.`);

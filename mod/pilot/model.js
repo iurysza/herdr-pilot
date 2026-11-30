@@ -392,9 +392,9 @@ export function scoreSkill(skill, rawQuery) {
 }
 
 export const SKILL_SORTS = [
-  { id: "category", label: "Category" },
   { id: "uses", label: "Most used" },
   { id: "recent", label: "Recent" },
+  { id: "category", label: "Category" },
   { id: "name", label: "A–Z" },
 ];
 
@@ -435,10 +435,11 @@ export function sortSkills(skills, sortMode = "category", usageMap = null, activ
     || a.name.localeCompare(b.name));
 }
 
-export function filterSkills(skills, query = "", categoryId = "all", sortMode = "category", usageMap = null, activeAgent = "shell") {
+export function filterSkills(skills, query = "", categoryId = "all", sortMode = "uses", usageMap = null, activeAgent = "shell", userOnly = false) {
+  const pool = userOnly ? skills.filter((s) => Boolean(s.userOnly)) : skills;
   const scoped = categoryId && categoryId !== "all"
-    ? skills.filter((s) => s.categoryId === categoryId)
-    : skills;
+    ? pool.filter((s) => s.categoryId === categoryId)
+    : pool;
   const q = query.trim();
   if (!q) {
     return sortSkills(scoped, sortMode, usageMap, activeAgent);
