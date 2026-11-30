@@ -95,15 +95,21 @@ function alpha(color, share) {
 }
 
 function renderEdgeFade(bgColor, side) {
-  // GPUI's `.bg()` accepts hex Color strings (not Background objects), so build a smooth 28px eased scrim from 7x4px stops.
-  const stops = ["f8", "dc", "b4", "88", "58", "2c", "10"];
+  // GPUI's `.bg()` accepts hex Color strings (not Background objects).
+  // Use flex_1() stops inside a fixed w(28) box so fractional zoom never leaves a subpixel gap on the right edge.
+  const stops = ["ff", "f4", "e4", "d0", "b8", "9e", "82", "66", "4c", "34", "20", "12", "08", "02"];
   const ordered = side === "left" ? stops : [...stops].reverse();
-  const el = h_flex().absolute().top(0).bottom(0).w(28);
-  if (side === "left") el.left(0);
-  else el.right(0);
-  return el.children(
-    ordered.map((share) => div().w(4).h_full().flex_none().bg(alpha(bgColor, share))),
-  );
+  return h_flex()
+    .id(`cat-fade-${side}`)
+    .absolute()
+    .top(2)
+    .bottom(2)
+    .w(28)
+    .when(side === "left", (el) => el.left(0))
+    .when(side === "right", (el) => el.right(0))
+    .children(
+      ordered.map((share) => div().flex_1().h_full().bg(alpha(bgColor, share))),
+    );
 }
 
 const keycap = (t, label, active = false) =>
@@ -1373,7 +1379,7 @@ export default class Pilot extends View {
           .id("cat-track")
           .flex_1()
           .min_w(0)
-          .h(34)
+          .h_full()
           .relative()
           .overflow_hidden()
           .on_size_change((size, cx) => {
@@ -1401,7 +1407,7 @@ export default class Pilot extends View {
                 .id(`cat-${cat.id}`)
                 .absolute()
                 .left(Math.round(pos.x - left))
-                .top(6)
+                .top(5)
                 .h(22)
                 .px(8)
                 .gap(4)
