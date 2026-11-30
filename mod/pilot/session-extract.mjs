@@ -24,6 +24,7 @@ import {
   previewOfBody,
   resolveCategory,
   sameCwd,
+  stripLeadingTitle,
 } from "./model.js";
 
 const TAIL_BYTES = 2_000_000;
@@ -135,7 +136,7 @@ export function scanSkills(agentId, cwd, home = homedir()) {
         categoryOrder: cat.order,
         path: resolve(skillFile),
         scope,
-        preview: previewOfBody(fm.body),
+        preview: previewOfBody(stripLeadingTitle(fm.body, name)),
       });
     }
   }

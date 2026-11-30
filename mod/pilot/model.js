@@ -203,15 +203,91 @@ export function parseSkillFrontmatter(content) {
   return { name, description, category, body };
 }
 
-export function previewOfBody(body, maxLines = 8, maxChars = 420) {
+function normalizeTitleKey(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+// Drop a redundant leading `# Heading` when it repeats the skill name shown right above.
+export function stripLeadingTitle(body, skillName = "") {
   if (typeof body !== "string" || !body.trim()) return "";
-  const lines = body
+  const lines = body.split(/\r?\n/);
+  let first = 0;
+  while (first < lines.length && !lines[first].trim()) first++;
+  const m = /^#\s+(.+?)\s*$/.exec(lines[first] || "");
+  if (m && skillName && normalizeTitleKey(m[1]) === normalizeTitleKey(skillName)) {
+    first++;
+    while (first < lines.length && !lines[first].trim()) first++;
+    return lines.slice(first).join("\n");
+  }
+  return lines.slice(first).join("\n");
+}
+
+export function previewOfBody(body, maxLines = 22, maxChars = 1200) {
+  if (typeof body !== "string" || !body.trim()) return "";
+  const rawLines = body
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
-    .filter((l, idx, arr) => !(l === "" && (idx === 0 || arr[idx - 1] === "")))
-    .slice(0, maxLines);
-  const joined = lines.join("\n").trim();
-  return joined.length > maxChars ? joined.slice(0, maxChars - 1).trimEnd() + "…" : joined;
+    .filter((l, idx, arr) => !(l === "" && (idx === 0 || arr[idx - 1] === "")));
+
+  const out = [];
+  let chars = 0;
+  let inFence = false;
+  let truncated = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (out.length >= maxLines || (chars > 0 && chars + line.length + 1 > maxChars)) {
+      truncated = true;
+      break;
+    }
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    out.push(line);
+    chars += line.length + 1;
+  }
+  if (inFence) out.push("```");
+  const joined = out.join("\n").trim();
+  if (!truncated && rawLines.length <= out.length) return joined;
+  return joined;
+}
+
+// Split a Markdown document into top-level renderable blocks while keeping fenced code blocks and tables intact.
+export function splitMarkdownBlocks(body) {
+  if (typeof body !== "string" || !body.trim()) return [];
+  const lines = body.split(/\r?\n/);
+  const blocks = [];
+  let buf = [];
+  let inFence = false;
+
+  const flush = () => {
+    const text = buf.join("\n").trim();
+    if (text) blocks.push(text);
+    buf = [];
+  };
+
+  for (const line of lines) {
+    const isFence = /^\s*```/.test(line);
+    if (isFence) {
+      inFence = !inFence;
+      buf.push(line);
+      if (!inFence) flush();
+      continue;
+    }
+    if (inFence) {
+      buf.push(line);
+      continue;
+    }
+    if (!line.trim()) {
+      flush();
+      continue;
+    }
+    // Start a new block on headings so each section is a clean scroll target.
+    if (/^#{1,6}\s+/.test(line) && buf.length > 0) {
+      flush();
+    }
+    buf.push(line);
+  }
+  if (inFence) buf.push("```");
+  flush();
+  return blocks;
 }
 
 // Fuzzy scoring: exact prefix > substring > ordered subsequence across name, category, description.

@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 - Single-key chords work straight from the home menu, alongside arrow keys, `Ctrl+H/J/K/L`, `Ctrl+N/P` and Vim `h/j/k/l` where no chord claims the key. `Esc` steps back one screen and closes from home.
-- **Skills** (`k`) fuzzy-searches project and global skill folders with live `SKILL.md` previews and an auto-centering category bar (`Tab` / `Shift+Tab`). `Enter` inserts, `Cmd+Enter` sends, `Ctrl+O` opens in Herdr Files and `Shift+Enter` opens `$EDITOR` (terminal editors inside a Herdr floating overlay, GUI editors like VS Code, Cursor or Zed directly).
+- **Skills** (`k`) fuzzy-searches project and global skill folders with rendered Markdown previews and an auto-centering category bar (`Tab` / `Shift+Tab`). `Enter` opens a scrollable full-width detail view (where `Enter` inserts, `Cmd+Enter` sends, `j`/`k` scrolls and `Esc` steps back). From the list, `Cmd+Enter` sends directly, `Ctrl+O` opens in Herdr Files and `Shift+Enter` opens `$EDITOR` (terminal editors inside a Herdr floating overlay, GUI editors like VS Code, Cursor or Zed directly).
 - **Chats** (`c`) runs BM25 full-text search across all 6 harnesses from `~/.cache/pilot/sessions.sqlite` (using Node's built-in `node:sqlite`, no external packages or background daemon). `Tab` / `Shift+Tab` cycles scope (folder, harness, all chats), `Enter` resumes in a new tab and `Shift+Enter` splits right.
 - **Plannotator** (`r`, `a`, `p`) spawns a detached bridge (`plannotator-bridge.mjs`) so closing the Herdr overlay never interrupts a browser review or annotation session. Returned feedback posts back to the focused terminal via `hc send`.
 
@@ -52,7 +52,7 @@ flowchart LR
 | Key | Action | Details |
 | --- | --- | --- |
 | `Cmd+Shift+K` | Open Pilot | Opens the overlay for the focused terminal |
-| `k` | Skills | Fuzzy search with `Tab` / `Shift+Tab` categories, `Enter` insert, `Cmd+Enter` send, `Shift+Enter` `$EDITOR`, `Ctrl+O` Herdr Files |
+| `k` | Skills | Fuzzy search with `Tab` / `Shift+Tab` categories and Markdown preview. `Enter` opens scrollable detail view (`Enter` insert, `j`/`k` scroll, `Esc` back), `Cmd+Enter` send, `Shift+Enter` `$EDITOR`, `Ctrl+O` Herdr Files |
 | `c` | Chats | Full-text BM25 search with highlighted snippets, `Tab` / `Shift+Tab` scope cycling, `Enter` resume in new tab, `Shift+Enter` split right |
 | `r` | Review | Launches `plannotator review --json` for the focused workspace |
 | `a` | Annotate last | Extracts the latest assistant reply and runs `plannotator annotate-last --stdin --json` |

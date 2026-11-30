@@ -316,6 +316,24 @@ async function main() {
     }
   });
 
+  test("stripLeadingTitle, previewOfBody, and splitMarkdownBlocks keep Markdown fences intact", () => {
+    const raw = "# Git worktrees\n\nUse this layout:\n\n```text\n~/dev/worktrees/<repo>/<wt>\n```\n\n## Rules\n\n- Keep clean\n- Verify paths\n";
+    const stripped = model.stripLeadingTitle(raw, "git-worktrees");
+    assert.ok(stripped.startsWith("Use this layout:"), "drops duplicate H1 matching skill name");
+    assert.equal(model.stripLeadingTitle("# Something Else\n\nBody", "git-worktrees"), "# Something Else\n\nBody");
+
+    const cut = model.previewOfBody("Intro\n\n```sh\necho 1\necho 2\necho 3\n```", 4, 200);
+    const fenceCount = (cut.match(/```/g) || []).length;
+    assert.equal(fenceCount % 2, 0, "closes truncated code fences cleanly");
+
+    const blocks = model.splitMarkdownBlocks(stripped);
+    assert.equal(blocks.length, 4);
+    assert.equal(blocks[0], "Use this layout:");
+    assert.ok(blocks[1].startsWith("```text") && blocks[1].endsWith("```"));
+    assert.equal(blocks[2], "## Rules");
+    assert.ok(blocks[3].startsWith("- Keep clean"));
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

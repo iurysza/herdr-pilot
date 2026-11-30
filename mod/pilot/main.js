@@ -1,7 +1,7 @@
 // Pilot: fast harness-agnostic chord palette, categorized skill picker, session search, and Plannotator launcher.
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
 import { View, div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState } from "gpui-base";
+import { h_flex, v_flex, Input, InputState, ScrollHandle, TextView } from "gpui-base";
 import {
   theme,
   settings,
@@ -13,6 +13,7 @@ import {
   hc,
   appHome,
   checking,
+  readTextFile,
   run,
   notify,
   closeOverlay,
@@ -31,9 +32,12 @@ import {
   flattenSections,
   formatRelativeAge,
   layoutStrip,
+  parseSkillFrontmatter,
   resumeArgv,
   sameCwd,
   splitHighlightSegments,
+  splitMarkdownBlocks,
+  stripLeadingTitle,
 } from "./model.js";
 
 const MOD = "mods/pilot";
@@ -51,6 +55,7 @@ const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
+  { keystroke: "escape", action: "pilot_back", context: "PilotDetail" },
 ];
 
 const HARNESS_ICONS = {
@@ -124,7 +129,9 @@ function sessionCache() {
 export default class Pilot extends View {
   init(_props, cx) {
     this.menuFocus = cx.focus_handle();
-    this.mode = "menu"; // "menu" | "picker" | "sessions"
+    this.detailFocus = cx.focus_handle();
+    this.detailScroll = ScrollHandle.new();
+    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions"
     this.groupStack = []; // [{ label, items }]
     this.menuIndex = 0;
     this.query = "";
@@ -134,6 +141,12 @@ export default class Pilot extends View {
     this.catManualLeft = null;
     this.skillIndex = 0;
     this.skillScrollTop = 0;
+    this.detailSkill = null;
+    this.detailBody = "";
+    this.detailBlocks = [];
+    this.detailLoading = false;
+    this.detailCursor = 0;
+    this.skillBodyCache = new Map();
     this.sessions = [];
     this.loadingSessions = false;
     this.searchingSessions = false;
@@ -181,7 +194,7 @@ export default class Pilot extends View {
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
-      this.pickCurrentSkill("stage", cx);
+      this.pickCurrentSkill("detail", cx);
     });
 
     this.sessionInput = InputState.new({ placeholder: "Search chats & transcripts…" });
@@ -446,6 +459,69 @@ export default class Pilot extends View {
     });
   }
 
+  enterSkillDetail(skill, cx) {
+    if (!skill) return;
+    this.mode = "skill-detail";
+    this.detailSkill = skill;
+    this.detailCursor = 0;
+    const cached = this.skillBodyCache.get(skill.path);
+    if (cached) {
+      this.detailBody = cached.body;
+      this.detailBlocks = cached.blocks;
+      this.detailLoading = false;
+      this.detailFocus.focus();
+      cx.notify();
+      return;
+    }
+    this.detailBody = skill.preview || "";
+    this.detailBlocks = splitMarkdownBlocks(this.detailBody);
+    this.detailLoading = true;
+    this.detailFocus.focus();
+    cx.notify();
+
+    const targetPath = skill.path;
+    const targetName = skill.name;
+    cx.spawn(async (cx) => {
+      try {
+        const raw = await readTextFile(targetPath);
+        if (typeof raw === "string") {
+          const fm = parseSkillFrontmatter(raw);
+          const body = stripLeadingTitle(fm.body, targetName);
+          const blocks = splitMarkdownBlocks(body);
+          this.skillBodyCache.set(targetPath, { body, blocks });
+          if (this.mode === "skill-detail" && this.detailSkill?.path === targetPath) {
+            this.detailBody = body;
+            this.detailBlocks = blocks;
+            this.detailLoading = false;
+            cx.notify();
+          }
+          return;
+        }
+      } catch { /* fall back to preview */ }
+      if (this.mode === "skill-detail" && this.detailSkill?.path === targetPath) {
+        this.detailLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  leaveSkillDetail(cx) {
+    this.mode = "picker";
+    this.detailSkill = null;
+    this.detailCursor = 0;
+    this.input.focus();
+    cx.notify();
+  }
+
+  scrollDetail(delta, cx) {
+    const count = this.detailBlocks.length;
+    if (count <= 0) return;
+    const next = Math.max(0, Math.min(count - 1, this.detailCursor + delta));
+    this.detailCursor = next;
+    this.detailScroll.scroll_to_item(next);
+    cx.notify();
+  }
+
   leavePicker(cx) {
     this.mode = "menu";
     this.menuFocus.focus();
@@ -456,6 +532,10 @@ export default class Pilot extends View {
     const now = Date.now();
     if (now - this.lastBackAt < 50) return;
     this.lastBackAt = now;
+    if (this.mode === "skill-detail") {
+      this.leaveSkillDetail(cx);
+      return;
+    }
     if (this.mode === "picker" || this.mode === "sessions") {
       this.leavePicker(cx);
       return;
@@ -694,6 +774,10 @@ export default class Pilot extends View {
     const list = this.filteredSkills();
     const skill = list[this.skillIndex];
     if (!skill) return;
+    if (how === "detail") {
+      this.enterSkillDetail(skill, cx);
+      return;
+    }
     if (how === "edit") {
       this.openInEditor(skill);
       return;
@@ -708,6 +792,63 @@ export default class Pilot extends View {
       return;
     }
     this.stageText(text, cx);
+  }
+
+  handleSkillDetailKey(e, cx) {
+    const skill = this.detailSkill;
+    if (!skill) return;
+    const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
+    if (e.key === "escape" || e.key === "backspace" || e.key === "left" || (plain && e.key === "h") || (e.modifiers.control && e.key === "h")) {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.key === "down" || (plain && e.key === "j") || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+      cx.stop_propagation();
+      this.scrollDetail(1, cx);
+      return;
+    }
+    if (e.key === "up" || (plain && e.key === "k") || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+      cx.stop_propagation();
+      this.scrollDetail(-1, cx);
+      return;
+    }
+    if (e.key === "pagedown" || e.key === "space" || (plain && e.key === "d") || (e.modifiers.control && e.key === "d")) {
+      cx.stop_propagation();
+      this.scrollDetail(4, cx);
+      return;
+    }
+    if (e.key === "pageup" || (plain && e.key === "u") || (e.modifiers.control && e.key === "u")) {
+      cx.stop_propagation();
+      this.scrollDetail(-4, cx);
+      return;
+    }
+    if (e.key === "home" || (plain && e.key === "g")) {
+      cx.stop_propagation();
+      this.scrollDetail(-this.detailBlocks.length, cx);
+      return;
+    }
+    if (e.key === "end" || (e.modifiers.shift && e.key === "g")) {
+      cx.stop_propagation();
+      this.scrollDetail(this.detailBlocks.length, cx);
+      return;
+    }
+    if ((plain && e.key === "e") || (e.key === "enter" && e.modifiers.shift)) {
+      cx.stop_propagation();
+      this.openInEditor(skill);
+      return;
+    }
+    if ((plain && e.key === "o") || (e.modifiers.control && e.key === "o")) {
+      cx.stop_propagation();
+      this.openInFiles(skill.path);
+      return;
+    }
+    if (e.key === "enter") {
+      cx.stop_propagation();
+      const text = adapterFor(this.target.agent).skillText(skill.name);
+      if (e.modifiers.platform || e.modifiers.control) this.sendText(text.trim());
+      else this.stageText(text, cx);
+    }
   }
 
   handleMenuKey(e, cx) {
@@ -889,6 +1030,9 @@ export default class Pilot extends View {
     const parts = ["Pilot"];
     if (this.mode === "picker") {
       parts.push("Skills");
+    } else if (this.mode === "skill-detail") {
+      parts.push("Skills");
+      if (this.detailSkill?.name) parts.push(this.detailSkill.name);
     } else if (this.mode === "sessions") {
       parts.push("Resume");
     } else {
@@ -1207,7 +1351,7 @@ export default class Pilot extends View {
           })
           .on_click((_e, cx) => {
             this.skillIndex = i;
-            this.pickCurrentSkill("stage", cx);
+            this.pickCurrentSkill("detail", cx);
           })
           .child(
             h_flex()
@@ -1281,90 +1425,88 @@ export default class Pilot extends View {
         .child("Select a skill to preview");
     }
 
-    const staged = adapterFor(this.target.agent).skillText(skill.name);
     const shortPath = skill.path.replace(/^\/Users\/[^/]+/, "~");
 
     return v_flex()
       .flex_1()
       .min_w(0)
       .h(SKILL_LIST_H)
-      .p(14)
-      .gap(10)
+      .px(16)
+      .py(12)
+      .gap(8)
       .overflow_hidden()
       .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .justify_between()
+        v_flex()
+          .flex_none()
+          .gap(4)
           .child(
-            div()
+            h_flex()
+              .gap(6)
+              .items_center()
               .min_w(0)
-              .truncate()
-              .text_size(15)
-              .font_semibold()
-              .text_color(t.foreground)
-              .child(skill.name),
+              .child(
+                div()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(15)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(skill.name),
+              )
+              .when(skill.scope === "project", (el) =>
+                el.child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .flex_none()
+                    .rounded(4)
+                    .bg(alpha(t.accent, "20"))
+                    .text_size(9.5)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child("local"),
+                ),
+              ),
           )
-          .child(
-            div()
-              .px(7)
-              .py(2)
-              .flex_none()
-              .rounded(999)
-              .bg(alpha(t.foreground, "10"))
-              .text_size(10.5)
-              .font_medium()
-              .text_color(t.muted)
-              .child(skill.categoryLabel),
+          .when(Boolean(skill.description), (el) =>
+            el.child(
+              div()
+                .text_size(12.5)
+                .line_height("18px")
+                .text_color(t.muted)
+                .child(skill.description),
+            ),
           ),
       )
-      .child(
-        h_flex()
-          .px(9)
-          .py(6)
-          .gap(8)
-          .items_center()
-          .rounded(6)
-          .bg(alpha(t.foreground, "08"))
-          .border_1()
-          .border_color(alpha(t.foreground, "10"))
-          .child(div().text_size(10.5).text_color(t.dim).child("INSERTS"))
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.accent).child(staged))),
-      )
-      .child(
-        div()
-          .text_size(12.5)
-          .line_height("18px")
-          .text_color(alpha(t.foreground, "dc"))
-          .child(skill.description || "No description in frontmatter."),
-      )
       .when(Boolean(skill.preview), (el) =>
-        el.child(
-          v_flex()
-            .flex_1()
-            .min_h(0)
-            .p(9)
-            .rounded(6)
-            .bg(alpha(t.foreground, "05"))
-            .overflow_hidden()
-            .child(
-              mono(
-                div()
-                  .text_size(11)
-                  .line_height("15px")
-                  .text_color(t.dim)
-                  .child(skill.preview),
+        el
+          .child(div().h(1).w_full().flex_none().bg(alpha(t.foreground, "0d")))
+          .child(
+            div()
+              .id(`skill-preview-scroll-${skill.name}`)
+              .flex_1()
+              .min_h(0)
+              .overflow_y_scrollbar()
+              .pr(4)
+              .child(
+                TextView.markdown(`skill-preview-md-${skill.name}`, skill.preview)
+                  .selectable(true)
+                  .scrollable(false)
+                  .raw_html(false)
+                  .text_size(12.5),
               ),
-            ),
-        ),
+          ),
       )
+      .when(!skill.preview, (el) => el.child(div().flex_1().min_h(0)))
       .child(
         h_flex()
           .flex_none()
           .items_center()
           .justify_between()
           .gap(8)
-          .pt(2)
+          .pt(4)
+          .border_t(1)
+          .border_color(alpha(t.foreground, "0c"))
           .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath)))
           .child(
             h_flex()
@@ -1378,12 +1520,14 @@ export default class Pilot extends View {
                   .py(3)
                   .flex_none()
                   .rounded(5)
-                  .bg(t.solid)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.input)
                   .cursor_pointer()
                   .text_size(11)
                   .font_medium()
-                  .text_color(t.solid_foreground)
-                  .hover((s) => s.opacity(0.88))
+                  .text_color(t.foreground)
+                  .hover((s) => s.bg(t.hover))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
                     this.openInEditor(skill);
@@ -1404,7 +1548,7 @@ export default class Pilot extends View {
                   .text_size(11)
                   .font_medium()
                   .text_color(t.foreground)
-                  .hover((s) => s.opacity(0.85))
+                  .hover((s) => s.bg(t.hover))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
                     this.openInFiles(skill.path);
@@ -1412,6 +1556,193 @@ export default class Pilot extends View {
                   .child("Open"),
               ),
           ),
+      );
+  }
+
+  renderSkillDetailView(t) {
+    const skill = this.detailSkill;
+    if (!skill) return v_flex().flex_1().min_h(0);
+
+    const shortPath = skill.path.replace(/^\/Users\/[^/]+/, "~");
+    const blocks = this.detailBlocks;
+
+    return v_flex()
+      .id("pilot-skill-detail")
+      .flex_1()
+      .min_h(0)
+      .track_focus(this.detailFocus)
+      .key_context("PilotDetail")
+      .on_action("pilot_back", (_e, cx) => {
+        cx.stop_propagation();
+        this.goBack(cx);
+      })
+      .on_key_down((e, cx) => this.handleSkillDetailKey(e, cx))
+      .child(
+        h_flex()
+          .flex_none()
+          .px(18)
+          .py(12)
+          .gap(12)
+          .items_start()
+          .justify_between()
+          .border_b(1)
+          .border_color(alpha(t.foreground, "10"))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(4)
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .min_w(0)
+                  .child(
+                    div()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(15.5)
+                      .font_semibold()
+                      .text_color(t.foreground)
+                      .child(skill.name),
+                  )
+                  .when(skill.scope === "project", (el) =>
+                    el.child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .flex_none()
+                        .rounded(4)
+                        .bg(alpha(t.accent, "20"))
+                        .text_size(9.5)
+                        .font_semibold()
+                        .text_color(t.accent)
+                        .child("local"),
+                    ),
+                  ),
+              )
+              .when(Boolean(skill.description), (el) =>
+                el.child(
+                  div()
+                    .text_size(12.5)
+                    .line_height("18px")
+                    .text_color(t.muted)
+                    .child(skill.description),
+                ),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .flex_none()
+              .items_center()
+              .pt(1)
+              .child(
+                div()
+                  .id("detail-insert-btn")
+                  .px(9)
+                  .py(4)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.solid)
+                  .cursor_pointer()
+                  .text_size(11.5)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    const text = adapterFor(this.target.agent).skillText(skill.name);
+                    this.stageText(text, cx);
+                  })
+                  .child("Insert"),
+              )
+              .child(
+                div()
+                  .id("detail-edit-btn")
+                  .px(8)
+                  .py(4)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.input)
+                  .cursor_pointer()
+                  .text_size(11.5)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.openInEditor(skill);
+                  })
+                  .child("Edit"),
+              )
+              .child(
+                div()
+                  .id("detail-open-btn")
+                  .px(8)
+                  .py(4)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.input)
+                  .cursor_pointer()
+                  .text_size(11.5)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.openInFiles(skill.path);
+                  })
+                  .child("Open"),
+              ),
+          ),
+      )
+      .child(
+        v_flex()
+          .id(`skill-detail-scroll-${skill.name}`)
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .track_scroll(this.detailScroll)
+          .px(18)
+          .py(14)
+          .gap(10)
+          .when(this.detailLoading && !blocks.length, (el) =>
+            el.child(div().text_size(12.5).text_color(t.dim).child("Loading skill…")),
+          )
+          .when(!this.detailLoading && !blocks.length, (el) =>
+            el.child(div().text_size(12.5).text_color(t.dim).child("No content in SKILL.md.")),
+          )
+          .when(blocks.length > 0, (el) =>
+            el.children(
+              blocks.map((block, i) =>
+                div()
+                  .id(`skill-detail-block-${skill.name}-${i}`)
+                  .w_full()
+                  .min_w(0)
+                  .child(
+                    TextView.markdown(`skill-detail-md-${skill.name}-${i}`, block)
+                      .selectable(true)
+                      .scrollable(false)
+                      .raw_html(false)
+                      .text_size(13),
+                  ),
+              ),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .px(18)
+          .py(6)
+          .border_t(1)
+          .border_color(alpha(t.foreground, "0c"))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath))),
       );
   }
 
@@ -1853,13 +2184,22 @@ export default class Pilot extends View {
     const hints =
       this.mode === "picker"
         ? [
-            ["↵", "insert"],
+            ["↵", "details"],
             ["⌘ ↵", "send"],
             ["⇧ ↵", "edit"],
             ["⌃ o", "open"],
             ["tab", "category"],
             ["esc", "back"],
           ]
+        : this.mode === "skill-detail"
+          ? [
+              ["↵", "insert"],
+              ["⌘ ↵", "send"],
+              ["e", "edit"],
+              ["o", "open"],
+              ["j/k", "scroll"],
+              ["esc", "back"],
+            ]
         : this.mode === "sessions"
           ? [
               ["↵", "open tab"],
@@ -1927,9 +2267,11 @@ export default class Pilot extends View {
       .child(
         isMenu
           ? this.renderMenuBody(t)
-          : this.mode === "sessions"
-            ? this.renderSessionsBody(t)
-            : this.renderPickerBody(t),
+          : this.mode === "skill-detail"
+            ? this.renderSkillDetailView(t)
+            : this.mode === "sessions"
+              ? this.renderSessionsBody(t)
+              : this.renderPickerBody(t),
       )
       .child(this.renderFooter(t));
   }
