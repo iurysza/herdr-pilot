@@ -36,11 +36,11 @@ flowchart TB
 
 ## Host key routing
 
-Herdr App's overlay host consumes `Esc` (`overlay.close`) and GPUI consumes `Tab`/`Shift+Tab` (focus traversal) before a view's `on_key_down` handler runs. Pilot handles those keys reliably by routing them through `"mod:pilot"` in `~/.config/herdr-app/keys.json`:
+Two layers intercept `Tab`, `Shift+Tab` and `Esc` before a view's `on_key_down` handler runs: `gpui-base`'s `Input` binds `tab`, `shift-tab` and `escape` inside context `"Input"`, and Herdr's overlay host wraps the mod with `"mod:pilot"`. Pilot handles both cleanly:
 
-- `"escape": "pilot.back"` pops the current sub-view (Skills, Chats, Session submenu, Plannotator submenu) back to Home, or closes the overlay from Home.
-- `"tab": "pilot.tab-next"` and `"shift-tab": "pilot.tab-prev"` cycle the auto-centering skill category strip in Skills or the scope pills (`folder`, `harness`, `all`) in Chats.
-- `nextCommand()` in `mod/pilot/main.js` applies a 50 ms debounce to avoid double-stepping if both host command and key event fire.
+- `init()` calls `cx.bind_keys()` with `PilotSearch > Input` (higher specificity than `"Input"`) and `PilotSearch`, dispatching `pilot_tab_next`, `pilot_tab_prev` and `pilot_back` to `.on_action(...)` handlers on the Skills and Chats containers.
+- `"mod:pilot"` in `~/.config/herdr-app/keys.json` routes `"escape": "pilot.back"`, `"tab": "pilot.tab-next"` and `"shift-tab": "pilot.tab-prev"` for overlay-level fallback when focus is outside an input.
+- `goBack()` and `stepTab()` apply a 50 ms debounce so matching both layers never double-steps.
 
 ## Harness detection and adapters
 

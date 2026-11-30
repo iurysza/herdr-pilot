@@ -43,6 +43,16 @@ const SKILL_LIST_H = 340;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
 
+// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Esc work while the search box is focused.
+const PILOT_SEARCH_KEYS = [
+  { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
+  { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch > Input" },
+  { keystroke: "escape", action: "pilot_back", context: "PilotSearch > Input" },
+  { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
+  { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
+  { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
+];
+
 const HARNESS_ICONS = {
   agy: { icon: "icons/antigravity.svg", tint: false },
   claude: { icon: "icons/claude.svg", tint: false },
@@ -186,6 +196,7 @@ export default class Pilot extends View {
       this.resumeCurrentSession("tab", cx);
     });
 
+    cx.bind_keys(PILOT_SEARCH_KEYS);
     this.menuFocus.focus();
 
     if (!checking()) {
@@ -1057,7 +1068,10 @@ export default class Pilot extends View {
           el
             .cursor_pointer()
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => this.cycleCategory(delta, cx)),
+            .on_click((_e, cx) => {
+              this.cycleCategory(delta, cx);
+              this.input.focus();
+            }),
         )
         .child(glyph);
 
@@ -1133,6 +1147,7 @@ export default class Pilot extends View {
                   this.catManualLeft = null;
                   this.skillIndex = 0;
                   this.skillScrollTop = 0;
+                  this.input.focus();
                   cx.notify();
                 })
                 .child(labels[i])
@@ -1409,6 +1424,19 @@ export default class Pilot extends View {
     return v_flex()
       .flex_1()
       .min_h(0)
+      .key_context("PilotSearch")
+      .on_action("pilot_tab_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(1, cx);
+      })
+      .on_action("pilot_tab_prev", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(-1, cx);
+      })
+      .on_action("pilot_back", (_e, cx) => {
+        cx.stop_propagation();
+        this.goBack(cx);
+      })
       .on_key_down((e, cx) => this.handlePickerKey(e, cx))
       .child(
         h_flex()
@@ -1468,7 +1496,10 @@ export default class Pilot extends View {
             .font_medium()
             .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
             .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .on_click((_e, cx) => this.setSessionScope(tab.id, cx))
+            .on_click((_e, cx) => {
+              this.setSessionScope(tab.id, cx);
+              this.sessionInput.focus();
+            })
             .child(tab.label);
         }),
       );
@@ -1773,6 +1804,19 @@ export default class Pilot extends View {
     return v_flex()
       .flex_1()
       .min_h(0)
+      .key_context("PilotSearch")
+      .on_action("pilot_tab_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(1, cx);
+      })
+      .on_action("pilot_tab_prev", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(-1, cx);
+      })
+      .on_action("pilot_back", (_e, cx) => {
+        cx.stop_propagation();
+        this.goBack(cx);
+      })
       .on_key_down((e, cx) => this.handleSessionKey(e, cx))
       .child(
         h_flex()
