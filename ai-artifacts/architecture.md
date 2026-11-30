@@ -32,7 +32,7 @@ flowchart TB
   Index --> DB
 ```
 
-`mod/pilot/model.js` imports no `herdr` or `gpui-kit` APIs so `mod/pilot/check-pilot.cjs` runs all 16 checks directly in Node.
+`mod/pilot/model.js` imports no `herdr` or `gpui-kit` APIs so `mod/pilot/check-pilot.cjs` runs all 19 checks directly in Node.
 
 ## Host key routing
 
@@ -49,6 +49,24 @@ On open, Pilot inspects `focused()` terminal metadata and foreground process arg
 - Skill discovery scans project skill directories first and global directories second, deduplicating by skill name and parsing YAML frontmatter (`description`, `metadata.category`) in `parseSkillFrontmatter()`.
 - Skill insertion formats the harness-specific trigger (`/skill:<name> `, `/<name> ` or `$<name> `) and sends it to the focused terminal without newline (`Enter`) or with newline (`Cmd+Enter`).
 - Resume launches the harness-specific CLI argv (`resumeArgv()`) inside a new tab (`Enter`) or right split (`Shift+Enter`).
+
+## Skills and usage stats
+
+Pilot does not call a harness skill API. It reads skill files and local transcripts directly from disk:
+
+- **Skill discovery (`session-extract.mjs`)**: scans the active harness's project skill directories first, then its global directories, deduplicating by skill name so project skills override global ones. Each `SKILL.md` is parsed locally by `parseSkillFrontmatter()` (`name`, `description`, `metadata.category`, `disable-model-invocation`).
+  - **Pi**: `<cwd>/.pi/skills`, `<cwd>/.agents/skills`, `~/.pi/agent/skills`, `~/.agents/skills`
+  - **Antigravity**: `<cwd>/.agents/skills`, `~/.gemini/config/skills`, `~/.agents/skills`
+  - **Claude Code**: `<cwd>/.claude/skills`, `<cwd>/.agents/skills`, `~/.claude/skills`, `~/.agents/skills`
+  - **Codex**: `<cwd>/.agents/skills`, `~/.codex/skills`, `~/.agents/skills`
+  - **Cursor**: `<cwd>/.cursor/skills`, `<cwd>/.agents/skills`, `~/.cursor/skills`, `~/.agents/skills`
+  - **OpenCode**: `<cwd>/.opencode/skills`, `<cwd>/.agents/skills`, `~/.config/opencode/skills`, `~/.agents/skills`
+- **User only vs Agent + user**: skills with `disable-model-invocation: true` in YAML frontmatter show as `User only`; all others show as `Agent + user`.
+- **Activation counts (`skill_uses`, schema v3)**: stored alongside the FTS5 session index in `~/.cache/pilot/sessions.sqlite` with primary key `(session_key, skill_name)`. Counts reflect **unique sessions** where a skill was activated, not raw turn count.
+  - **User invocations**: explicit prompt triggers (`/skill:<name>`, `<skill name="...">`, `<command-name>/name</command-name>`, `$skill`, or leading `/<name>` slash commands).
+  - **Agent invocations**: tool calls loading a skill (`skill` tool, file-read tools targeting `<skill>/SKILL.md`, or shell reads of `SKILL.md`) in sessions without a matching user trigger.
+  - **Last used**: latest session `updated_at` timestamp for that skill (per harness and overall).
+  - **Limits**: transcripts over 512 KB are read via head (32 KB) + tail (480 KB), so mid-session activations in very large logs may be missed, and hidden system-prompt injections that leave no transcript trace are not counted.
 
 ## Standalone SQLite FTS5 index
 

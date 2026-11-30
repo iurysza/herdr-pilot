@@ -43,6 +43,7 @@ import {
 } from "./model.js";
 
 const MOD = "mods/pilot";
+const SKILL_STATS_DOCS_URL = "https://github.com/iurysza/herdr-pilot/blob/main/ai-artifacts/architecture.md#skills-and-usage-stats";
 const SKILL_ROW_H = 34;
 const SESSION_ROW_H = 46;
 const SKILL_LIST_H = 340;
@@ -179,6 +180,7 @@ export default class Pilot extends View {
     this.skillBodyCache = new Map();
     this.skillSort = "uses";
     this.skillUserOnly = false;
+    this.showSkillInfo = false;
     this.sessions = [];
     this.loadingSessions = false;
     this.searchingSessions = false;
@@ -466,6 +468,7 @@ export default class Pilot extends View {
     this.categoryId = "all";
     this.catManualLeft = null;
     this.query = "";
+    this.showSkillInfo = false;
     this.skillIndex = 0;
     this.skillScrollTop = 0;
     this.input.set_value("");
@@ -684,6 +687,12 @@ export default class Pilot extends View {
     this.lastBackAt = now;
     if (this.mode === "skill-detail") {
       this.leaveSkillDetail(cx);
+      return;
+    }
+    if (this.mode === "picker" && this.showSkillInfo) {
+      this.showSkillInfo = false;
+      this.input.focus();
+      cx.notify();
       return;
     }
     if (this.mode === "picker" || this.mode === "sessions") {
@@ -1550,6 +1559,11 @@ export default class Pilot extends View {
           })
           .on_click((_e, cx) => {
             this.skillIndex = i;
+            if (this.showSkillInfo) {
+              this.showSkillInfo = false;
+              cx.notify();
+              return;
+            }
             this.pickCurrentSkill("detail", cx);
           })
           .child(
@@ -1729,6 +1743,156 @@ export default class Pilot extends View {
           .text_size(11)
           .text_color(usage.total > 0 ? t.muted : t.dim)
           .child(summary),
+      );
+  }
+
+  renderSkillInfoPanel(t) {
+    const agentId = this.target.agent || "shell";
+    const harnessLabel = AGENTS[agentId]?.label ?? "this harness";
+    const shortCwd = this.target.cwd ? this.target.cwd.replace(/^\/Users\/[^/]+/, "~") : "";
+    const dirs = adapterFor(agentId).skillDirs("~", shortCwd);
+    const projectDirs = shortCwd ? dirs.filter((d) => d.startsWith(shortCwd)) : [];
+    const globalDirs = dirs.filter((d) => !shortCwd || !d.startsWith(shortCwd));
+
+    const section = (title, body, extra = null) =>
+      v_flex()
+        .flex_none()
+        .gap(4)
+        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(title))
+        .child(div().text_size(11.5).line_height("17px").text_color(t.muted).child(body))
+        .when(Boolean(extra), (el) => el.child(extra));
+
+    const pathGroup = (tag, list) =>
+      h_flex()
+        .gap(6)
+        .items_start()
+        .child(div().w(44).flex_none().text_size(10).text_color(t.dim).child(tag))
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(2)
+            .children(
+              list.map((p) =>
+                mono(div().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(p)),
+              ),
+            ),
+        );
+
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .h(SKILL_LIST_H)
+      .px(16)
+      .py(12)
+      .gap(10)
+      .overflow_hidden()
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(svg(`${MOD}/icons/info.svg`).size(14).flex_none().text_color(t.accent))
+              .child(div().text_size(14).font_semibold().text_color(t.foreground).child("About skills & stats")),
+          )
+          .child(
+            div()
+              .id("skill-info-close")
+              .px(7)
+              .py(2)
+              .flex_none()
+              .rounded(5)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.input)
+              .cursor_pointer()
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.foreground)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.showSkillInfo = false;
+                this.input.focus();
+                cx.notify();
+              })
+              .child("Done"),
+          ),
+      )
+      .child(
+        v_flex()
+          .id("skill-info-scroll")
+          .flex_1()
+          .min_h(0)
+          .gap(12)
+          .pr(2)
+          .overflow_y_scrollbar()
+          .child(
+            section(
+              `Where ${harnessLabel} skills come from`,
+              "Scanned directly from SKILL.md files on disk, not a harness API. Project skills override global skills with the same name.",
+              v_flex()
+                .flex_none()
+                .mt(2)
+                .p(8)
+                .gap(5)
+                .rounded(7)
+                .bg(alpha(t.foreground, "04"))
+                .border_1()
+                .border_color(alpha(t.foreground, "0c"))
+                .when(projectDirs.length > 0, (el) => el.child(pathGroup("Project", projectDirs)))
+                .when(globalDirs.length > 0, (el) => el.child(pathGroup("Global", globalDirs))),
+            ),
+          )
+          .child(
+            section(
+              "User only vs Agent + user",
+              "Read from disable-model-invocation: true in each skill's YAML frontmatter.",
+            ),
+          )
+          .child(
+            section(
+              "Activation counts & last used",
+              "Parsed incrementally from local session logs across all 6 harnesses. Counts unique sessions per skill: User = explicit prompt triggers (/skill, $skill), Agent = SKILL.md reads or skill tool calls.",
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .pt(6)
+          .border_t(1)
+          .border_color(alpha(t.foreground, "0c"))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child("~/.cache/pilot/sessions.sqlite")))
+          .child(
+            div()
+              .id("skill-info-docs-btn")
+              .px(8)
+              .py(3)
+              .flex_none()
+              .rounded(5)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.input)
+              .cursor_pointer()
+              .text_size(11)
+              .font_medium()
+              .text_color(t.foreground)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                exec("open", [SKILL_STATS_DOCS_URL]);
+              })
+              .child("Read docs ↗"),
+          ),
       );
   }
 
@@ -2343,6 +2507,38 @@ export default class Pilot extends View {
                   .bg(this.skillUserOnly ? t.accent : alpha(t.dim, "80")),
               )
               .child("User only"),
+          )
+          .child(
+            h_flex()
+              .id("skill-info-btn")
+              .size(22)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(5)
+              .border_1()
+              .cursor_pointer()
+              .accessibility_label("How skills and stats are collected")
+              .when(this.showSkillInfo, (el) =>
+                el
+                  .bg(alpha(t.accent, "22"))
+                  .border_color(alpha(t.accent, "55"))
+                  .text_color(t.accent),
+              )
+              .when(!this.showSkillInfo, (el) =>
+                el
+                  .bg(alpha(t.foreground, "0a"))
+                  .border_color(alpha(t.foreground, "12"))
+                  .text_color(t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground)),
+              )
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.showSkillInfo = !this.showSkillInfo;
+                this.input.focus();
+                cx.notify();
+              })
+              .child(svg(`${MOD}/icons/info.svg`).size(12.5).flex_none()),
           ),
       )
       .when(Boolean(catBar), (el) => el.child(catBar))
@@ -2353,7 +2549,7 @@ export default class Pilot extends View {
           .py(4)
           .child(this.renderSkillList(t, list))
           .child(div().w(1).h_full().flex_none().bg(alpha(t.foreground, "10")))
-          .child(this.renderSkillDetail(t, activeSkill)),
+          .child(this.showSkillInfo ? this.renderSkillInfoPanel(t) : this.renderSkillDetail(t, activeSkill)),
       );
   }
 
