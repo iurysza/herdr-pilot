@@ -847,5 +847,47 @@ export function formatRelativeAge(tsMs, now = Date.now()) {
   return `${Math.floor(days / 7)}w`;
 }
 
+// Read live cols/rows for a terminal address from Herdr's `terminals()` snapshot.
+export function resolveTerminalDimensions(terminalsList, terminalAddress) {
+  if (!Array.isArray(terminalsList) || !terminalAddress) return { cols: 0, rows: 0 };
+  const hit = terminalsList.find((t) => t && t.address === terminalAddress);
+  const cols = Number(hit?.cols);
+  const rows = Number(hit?.rows);
+  return {
+    cols: Number.isInteger(cols) && cols > 0 ? cols : 0,
+    rows: Number.isInteger(rows) && rows > 0 ? rows : 0,
+  };
+}
+
+// Build detached shell exec args for fast interactive terminal delivery (with safe fallback to `hc send`).
+export function buildFastSendExec(senderPath, terminal, text, { cols = 0, rows = 0, submit = true } = {}) {
+  const submitFlag = submit ? "--submit" : "--no-submit";
+  const script = [
+    'trap "" HUP',
+    'PY=/usr/bin/python3',
+    '[ -x "$PY" ] || PY=$(command -v python3 2>/dev/null || true)',
+    'if [ -n "$PY" ] && [ -f "$1" ]; then',
+    '  "$PY" -S "$1" --terminal "$2" --text "$3" --cols "$4" --rows "$5" "$6" --fallback >/dev/null 2>&1 </dev/null &',
+    'else',
+    '  hc send "$2" "$3" >/dev/null 2>&1 </dev/null &',
+    'fi',
+  ].join("\n");
+  return {
+    command: "sh",
+    args: [
+      "-c",
+      script,
+      "sh",
+      String(senderPath || ""),
+      String(terminal || ""),
+      String(text ?? ""),
+      String(Number.isInteger(cols) && cols > 0 ? cols : 0),
+      String(Number.isInteger(rows) && rows > 0 ? rows : 0),
+      submitFlag,
+    ],
+  };
+}
+
+
 
 

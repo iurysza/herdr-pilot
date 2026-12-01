@@ -26,6 +26,7 @@ import {
   SKILL_SORTS,
   adapterFor,
   baseName,
+  buildFastSendExec,
   buildHomeSections,
   categoriesForSkills,
   detectAgent,
@@ -36,6 +37,7 @@ import {
   layoutStrip,
   parseSkillFrontmatter,
   parseTerminalAddress,
+  resolveTerminalDimensions,
   resumeArgv,
   sameCwd,
   splitHighlightSegments,
@@ -732,10 +734,12 @@ export default class Pilot extends View {
     cx.write_to_clipboard(text);
     this.close();
     if (this.target.pane) run("pane.focus", { pane: this.target.pane });
+    else if (this.target.terminal) run("pane.focus", { terminal: this.target.terminal });
     run("terminal.paste");
   }
 
-  // Send text + Enter directly to the focused terminal via `hc send`.
+  // Send text + Enter immediately to the focused terminal via size-matched `hc attach`
+  // (bypassing `hc send`'s 3 s quiet wait, 60 s draft wait, and 5 s turn wait), with safe fallback to `hc send`.
   sendText(text) {
     if (!text) return;
     if (!this.target.terminal) {
@@ -746,9 +750,14 @@ export default class Pilot extends View {
     if (this.acting) return;
     this.acting = true;
     const t = this.target.terminal;
+    const dims = resolveTerminalDimensions(terminals(), t);
+    const sender = `${this.scriptsDir()}/terminal-send.py`;
+    const { command, args } = buildFastSendExec(sender, t, text, dims);
     // Detached so closing the overlay never cancels the send.
-    exec("sh", ["-c", 'nohup hc send "$1" "$2" >/dev/null 2>&1 </dev/null &', "sh", t, text]);
+    exec(command, args);
     this.close();
+    if (this.target.pane) run("pane.focus", { pane: this.target.pane });
+    else if (this.target.terminal) run("pane.focus", { terminal: t });
   }
 
   launchDetachedBridge(subcommand, extraArgs = [], toast = null) {
