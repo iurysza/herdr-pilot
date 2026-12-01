@@ -15,7 +15,16 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
-const SENDER_PY = join(REPO_ROOT, "mod", "pilot", "terminal-send.py");
+const SENDER_C = join(REPO_ROOT, "mod", "pilot", "terminal-send.c");
+
+function compileSender(outPath) {
+  let r = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-o", outPath, SENDER_C], { encoding: "utf8", timeout: 10000 });
+  if (r.status !== 0) {
+    r = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-o", outPath, SENDER_C, "-lutil"], { encoding: "utf8", timeout: 10000 });
+  }
+  if (r.status !== 0) throw new Error(`Failed to compile terminal-send.c: ${r.stderr}`);
+  return outPath;
+}
 
 function parseArgs(argv) {
   const opts = { runs: 3, json: false, assertSpeedup: 0, skills: 97 };
@@ -185,12 +194,12 @@ async function measureHcSend(term, text) {
   };
 }
 
-// Measure new `terminal-send.py` end-to-end wall clock + internal phases.
-function measureFastSend(pythonBin, term, text, cols, rows) {
+// Measure new compiled `terminal-send` C helper end-to-end wall clock + internal phases.
+function measureFastSend(senderBin, term, text, cols, rows) {
   const t0 = performance.now();
   const r = spawnSync(
-    pythonBin,
-    ["-S", SENDER_PY, "--terminal", term, "--text", text, "--cols", String(cols), "--rows", String(rows), "--submit", "--json"],
+    senderBin,
+    ["--terminal", term, "--text", text, "--cols", String(cols), "--rows", String(rows), "--submit", "--json"],
     { encoding: "utf8", timeout: 5000 },
   );
   const wallMs = performance.now() - t0;
@@ -210,6 +219,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const pythonBin = resolvePython();
   const root = mkdtempSync(join(tmpdir(), "pilot-skill-bench-"));
+  const senderBin = compileSender(join(root, "terminal-send"));
   const suffix = String(process.pid).slice(-4);
   let piTerm = null;
   let catTerm = null;
@@ -265,7 +275,7 @@ async function main() {
 
       await viewer.sendCmd("KEY");
       await sleep(150);
-      interactiveAfter.push(measureFastSend(pythonBin, piTerm, "/skill:demo-skill", cols, rows));
+      interactiveAfter.push(measureFastSend(senderBin, piTerm, "/skill:demo-skill", cols, rows));
       await sleep(120);
     }
 
@@ -276,7 +286,7 @@ async function main() {
       await sleep(3600);
       quietBefore.push(await measureHcSend(piTerm, "/skill:demo-skill"));
       await sleep(200);
-      quietAfter.push(measureFastSend(pythonBin, piTerm, "/skill:demo-skill", cols, rows));
+      quietAfter.push(measureFastSend(senderBin, piTerm, "/skill:demo-skill", cols, rows));
     }
 
     // 3. Unsent draft in Pi prompt (hc send blocks until cleared; fast-send submits immediately).
@@ -288,11 +298,11 @@ async function main() {
     await sleep(150);
     await viewer.sendCmd("DRAFT");
     await sleep(150);
-    const draftAfter = measureFastSend(pythonBin, piTerm, "/skill:demo-skill", cols, rows);
+    const draftAfter = measureFastSend(senderBin, piTerm, "/skill:demo-skill", cols, rows);
 
     // 4. Plain non-bracketed-paste terminal (`cat`).
     const catInfo = getTerminalInfo(catTerm);
-    const catAfter = measureFastSend(pythonBin, catTerm, "/skill:demo-skill", catInfo.cols, catInfo.rows);
+    const catAfter = measureFastSend(senderBin, catTerm, "/skill:demo-skill", catInfo.cols, catInfo.rows);
     await sleep(50);
     const catScreen = readScreen(catTerm).trim();
     const sizeAfter = getTerminalInfo(piTerm);
@@ -336,7 +346,7 @@ async function main() {
     } else {
       console.log(`Pilot skill-send benchmark (isolated Pi, ${opts.skills} skills, ${opts.runs} runs/scenario):`);
       console.log("");
-      console.log("| Scenario | Before (`hc send` submit) | Before (`hc send` exit) | After (`terminal-send.py` wall) | Speedup (submit) | Speedup (exit) |");
+      console.log("| Scenario | Before (`hc send` submit) | Before (`hc send` exit) | After (`terminal-send` C wall) | Speedup (submit) | Speedup (exit) |");
       console.log("| --- | ---: | ---: | ---: | ---: | ---: |");
       console.log(
         `| Interactive Pi (recent key) | ${summary.interactive.beforeSubmitMedianMs} ms | ${summary.interactive.beforeExitMedianMs} ms | ${summary.interactive.afterWallMedianMs} ms | ${summary.interactive.speedupSubmit}x | ${summary.interactive.speedupExit}x |`,

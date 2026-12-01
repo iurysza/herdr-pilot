@@ -859,15 +859,25 @@ export function resolveTerminalDimensions(terminalsList, terminalAddress) {
   };
 }
 
-// Build detached shell exec args for fast interactive terminal delivery (with safe fallback to `hc send`).
-export function buildFastSendExec(senderPath, terminal, text, { cols = 0, rows = 0, submit = true } = {}) {
+// Build detached shell exec args for fast interactive terminal delivery via auto-compiled C helper
+// (with safe fallback to `hc send` if `cc` is unavailable or compile/attach fails).
+export function buildFastSendExec(sourcePath, terminal, text, { cols = 0, rows = 0, submit = true } = {}) {
   const submitFlag = submit ? "--submit" : "--no-submit";
   const script = [
     'trap "" HUP',
-    'PY=/usr/bin/python3',
-    '[ -x "$PY" ] || PY=$(command -v python3 2>/dev/null || true)',
-    'if [ -n "$PY" ] && [ -f "$1" ]; then',
-    '  "$PY" -S "$1" --terminal "$2" --text "$3" --cols "$4" --rows "$5" "$6" --fallback >/dev/null 2>&1 </dev/null &',
+    'CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/pilot"',
+    'BIN="$CACHE/terminal-send"',
+    'if [ -f "$1" ] && { [ ! -x "$BIN" ] || [ "$1" -nt "$BIN" ]; }; then',
+    '  mkdir -p "$CACHE" 2>/dev/null || true',
+    '  TMP="$BIN.$$"',
+    '  if cc -O2 -o "$TMP" "$1" 2>/dev/null || cc -O2 -o "$TMP" "$1" -lutil 2>/dev/null; then',
+    '    mv -f "$TMP" "$BIN" 2>/dev/null || rm -f "$TMP"',
+    '  else',
+    '    rm -f "$TMP" 2>/dev/null || true',
+    '  fi',
+    'fi',
+    'if [ -x "$BIN" ]; then',
+    '  "$BIN" --terminal "$2" --text "$3" --cols "$4" --rows "$5" "$6" --fallback >/dev/null 2>&1 </dev/null &',
     'else',
     '  hc send "$2" "$3" >/dev/null 2>&1 </dev/null &',
     'fi',
@@ -878,13 +888,34 @@ export function buildFastSendExec(senderPath, terminal, text, { cols = 0, rows =
       "-c",
       script,
       "sh",
-      String(senderPath || ""),
+      String(sourcePath || ""),
       String(terminal || ""),
       String(text ?? ""),
       String(Number.isInteger(cols) && cols > 0 ? cols : 0),
       String(Number.isInteger(rows) && rows > 0 ? rows : 0),
       submitFlag,
     ],
+  };
+}
+
+// Pre-compile `terminal-send.c` into `~/.cache/pilot/terminal-send` when missing or stale.
+export function buildFastSendWarmupExec(sourcePath) {
+  const script = [
+    'CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/pilot"',
+    'BIN="$CACHE/terminal-send"',
+    '[ -f "$1" ] || exit 0',
+    '[ -x "$BIN" ] && [ ! "$1" -nt "$BIN" ] && exit 0',
+    'mkdir -p "$CACHE" 2>/dev/null || exit 0',
+    'TMP="$BIN.$$"',
+    'if cc -O2 -o "$TMP" "$1" 2>/dev/null || cc -O2 -o "$TMP" "$1" -lutil 2>/dev/null; then',
+    '  mv -f "$TMP" "$BIN" 2>/dev/null || rm -f "$TMP"',
+    'else',
+    '  rm -f "$TMP" 2>/dev/null || true',
+    'fi',
+  ].join("\n");
+  return {
+    command: "sh",
+    args: ["-c", script, "sh", String(sourcePath || "")],
   };
 }
 
