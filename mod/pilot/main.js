@@ -27,6 +27,7 @@ import {
   adapterFor,
   baseName,
   buildFastSendExec,
+  buildFastSendWarmupExec,
   buildHomeSections,
   categoriesForSkills,
   detectAgent,
@@ -260,6 +261,11 @@ export default class Pilot extends View {
     if (!checking()) {
       this.hydrateTargetAndSkills(cx);
       this.hydrateSkillUsage(cx);
+      if (!globalThis.__pilotFastSendWarmed) {
+        globalThis.__pilotFastSendWarmed = true;
+        const warm = buildFastSendWarmupExec(`${this.scriptsDir()}/terminal-send.c`);
+        exec(warm.command, warm.args, { timeout: 10000 }).catch(() => {});
+      }
       cx.spawn(async (cx) => {
         for (;;) {
           const cmd = await nextCommand();
@@ -751,7 +757,7 @@ export default class Pilot extends View {
     this.acting = true;
     const t = this.target.terminal;
     const dims = resolveTerminalDimensions(terminals(), t);
-    const sender = `${this.scriptsDir()}/terminal-send.py`;
+    const sender = `${this.scriptsDir()}/terminal-send.c`;
     const { command, args } = buildFastSendExec(sender, t, text, dims);
     // Detached so closing the overlay never cancels the send.
     exec(command, args);

@@ -429,7 +429,7 @@ async function main() {
     assert.deepEqual(model.filterSkills(skills, "", "all", "uses", usage, "pi", true).map((s) => s.name), ["alpha"]);
   });
 
-  test("resolveTerminalDimensions and buildFastSendExec build safe detached fast-send args", () => {
+  test("resolveTerminalDimensions, buildFastSendExec, and buildFastSendWarmupExec build safe auto-compile args", () => {
     const terms = [
       { address: "t1", cols: 132, rows: 40 },
       { address: "work/t2", cols: 0, rows: -1 },
@@ -438,53 +438,54 @@ async function main() {
     assert.deepEqual(model.resolveTerminalDimensions(terms, "work/t2"), { cols: 0, rows: 0 });
     assert.deepEqual(model.resolveTerminalDimensions(terms, "missing"), { cols: 0, rows: 0 });
 
-    const execSpec = model.buildFastSendExec("/tmp/terminal-send.py", "t1", "/skill:writing", { cols: 132, rows: 40 });
+    const execSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing", { cols: 132, rows: 40 });
     assert.equal(execSpec.command, "sh");
     assert.equal(execSpec.args[0], "-c");
+    assert.match(execSpec.args[1], /cc -O2/);
     assert.match(execSpec.args[1], /--fallback/);
     assert.match(execSpec.args[1], /hc send/);
-    assert.deepEqual(execSpec.args.slice(3), ["/tmp/terminal-send.py", "t1", "/skill:writing", "132", "40", "--submit"]);
+    assert.deepEqual(execSpec.args.slice(3), ["/tmp/terminal-send.c", "t1", "/skill:writing", "132", "40", "--submit"]);
 
-    const stageSpec = model.buildFastSendExec("/tmp/terminal-send.py", "t1", "/skill:writing ", { submit: false });
+    const stageSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing ", { submit: false });
     assert.equal(stageSpec.args[stageSpec.args.length - 1], "--no-submit");
+
+    const warmSpec = model.buildFastSendWarmupExec("/tmp/terminal-send.c");
+    assert.equal(warmSpec.command, "sh");
+    assert.equal(warmSpec.args[3], "/tmp/terminal-send.c");
   });
 
-  const pyBin = spawnSync("/usr/bin/python3", ["-S", "-c", ""], { stdio: "ignore", timeout: 2000 }).status === 0
-    ? "/usr/bin/python3"
-    : spawnSync("python3", ["-S", "-c", ""], { stdio: "ignore", timeout: 2000 }).status === 0
-      ? "python3"
-      : null;
-
-  if (pyBin) {
-    test("terminal-send.py detects DEC 2004 bracketed paste mode transitions accurately", () => {
-      const pyTest = [
-        "import importlib.util, sys",
-        "spec = importlib.util.spec_from_file_location('ts', sys.argv[1])",
-        "mod = importlib.util.module_from_spec(spec)",
-        "spec.loader.exec_module(mod)",
-        "assert mod.detect_bracketed_paste(b'hello') is False",
-        "assert mod.detect_bracketed_paste(b'\\x1b[?2004hprompt') is True",
-        "assert mod.detect_bracketed_paste(b'\\x1b[?2004h...\\x1b[?2004l') is False",
-        "assert mod.detect_bracketed_paste(b'\\x1b[?2004l...\\x1b[?2004h') is True",
-      ].join("\n");
-      const r = spawnSync(pyBin, ["-S", "-c", pyTest, join(__dirname, "terminal-send.py")], { encoding: "utf8", timeout: 3000 });
-      assert.equal(r.status, 0, r.stderr || "python helper unit test failed");
+  const hasCc = spawnSync("cc", ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0;
+  let compiledSender = null;
+  let senderTmpDir = null;
+  if (hasCc) {
+    test("terminal-send.c compiles cleanly with strict warnings and passes DEC 2004 self-test", () => {
+      senderTmpDir = mkdtempSync(join(tmpdir(), "pilot-ts-bin-"));
+      compiledSender = join(senderTmpDir, "terminal-send");
+      const src = join(__dirname, "terminal-send.c");
+      let r = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "-o", compiledSender, src], { encoding: "utf8", timeout: 10000 });
+      if (r.status !== 0) {
+        r = spawnSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "-o", compiledSender, src, "-lutil"], { encoding: "utf8", timeout: 10000 });
+      }
+      assert.equal(r.status, 0, r.stderr || "terminal-send.c failed to compile");
+      const st = spawnSync(compiledSender, ["--self-test"], { encoding: "utf8", timeout: 3000 });
+      assert.equal(st.status, 0, st.stderr || "terminal-send --self-test failed");
     });
   }
 
-  const hasHc = Boolean(pyBin) && spawnSync("hc", ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0;
+  const hasHc = Boolean(compiledSender) && spawnSync("hc", ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0;
   if (hasHc) {
-    test("terminal-send.py delivers fast without escape garbage or resize on live cat terminal", () => {
-      const senderPath = join(__dirname, "terminal-send.py");
+    test("terminal-send C binary delivers fast without escape garbage or resize on live cat terminal", () => {
+      const srcPath = join(__dirname, "terminal-send.c");
       const catTerm = JSON.parse(
         execFileSync("hc", ["run", "--bg", "--json", "--no-notify", "--rm", "--", "cat"], { encoding: "utf8", timeout: 5000 }),
       ).address;
+      const cacheRoot = mkdtempSync(join(tmpdir(), "pilot-cache-test-"));
       try {
         const before = JSON.parse(execFileSync("hc", ["get", catTerm, "--json"], { encoding: "utf8", timeout: 3000 }));
         const t0 = performance.now();
         const r = spawnSync(
-          pyBin,
-          ["-S", senderPath, "--terminal", catTerm, "--text", "/skill:check-fast", "--cols", String(before.cols), "--rows", String(before.rows), "--submit", "--json"],
+          compiledSender,
+          ["--terminal", catTerm, "--text", "/skill:check-fast", "--cols", String(before.cols), "--rows", String(before.rows), "--submit", "--json"],
           { encoding: "utf8", timeout: 5000 },
         );
         const wallMs = performance.now() - t0;
@@ -493,7 +494,7 @@ async function main() {
         assert.equal(data.ok, true);
         assert.equal(data.method, "attach");
         assert.equal(data.bracketedPaste, false);
-        assert.ok(wallMs < 500, `expected < 500 ms, got ${wallMs.toFixed(1)} ms`);
+        assert.ok(wallMs < 250, `expected < 250 ms, got ${wallMs.toFixed(1)} ms`);
 
         const after = JSON.parse(execFileSync("hc", ["get", catTerm, "--json"], { encoding: "utf8", timeout: 3000 }));
         assert.equal(after.cols, before.cols, "terminal cols must not change");
@@ -503,23 +504,29 @@ async function main() {
         assert.ok(screen.includes("/skill:check-fast"), "skill text must appear on terminal");
         assert.ok(!screen.includes("200~"), "must not emit bracketed-paste escapes when mode 2004 is off");
 
-        // Also verify the exact detached shell launcher used by main.js delivers cleanly.
-        const spec = model.buildFastSendExec(senderPath, catTerm, "/skill:detached-ok", { cols: before.cols, rows: before.rows });
-        const shRes = spawnSync(spec.command, spec.args, { encoding: "utf8", timeout: 3000 });
+        // Also verify the exact detached auto-compiling shell launcher used by main.js delivers cleanly.
+        const spec = model.buildFastSendExec(srcPath, catTerm, "/skill:detached-ok", { cols: before.cols, rows: before.rows });
+        const shRes = spawnSync(spec.command, spec.args, {
+          encoding: "utf8",
+          timeout: 10000,
+          env: { ...process.env, XDG_CACHE_HOME: cacheRoot },
+        });
         assert.equal(shRes.status, 0, shRes.stderr);
-        const deadline = Date.now() + 1000;
+        const deadline = Date.now() + 2000;
         let sawDetached = false;
         while (Date.now() < deadline) {
           const s = spawnSync("hc", ["read", catTerm], { encoding: "utf8", timeout: 2000 }).stdout || "";
           if (s.includes("/skill:detached-ok")) { sawDetached = true; break; }
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
         }
-        assert.ok(sawDetached, "detached buildFastSendExec command must deliver text");
+        assert.ok(sawDetached, "detached buildFastSendExec command must auto-compile and deliver text");
       } finally {
         spawnSync("hc", ["kill", catTerm], { stdio: "ignore", timeout: 3000 });
+        rmSync(cacheRoot, { recursive: true, force: true });
       }
     });
   }
+  if (senderTmpDir) rmSync(senderTmpDir, { recursive: true, force: true });
 
   console.log(`All ${passed} checks passed.`);
 }
