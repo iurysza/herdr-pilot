@@ -446,8 +446,39 @@ async function main() {
     assert.match(execSpec.args[1], /hc send/);
     assert.deepEqual(execSpec.args.slice(3), ["/tmp/terminal-send.c", "t1", "/skill:writing", "132", "40", "--submit"]);
 
-    const stageSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing ", { submit: false });
-    assert.equal(stageSpec.args[stageSpec.args.length - 1], "--no-submit");
+    const stageSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing ", {
+      submit: false,
+      prepend: true,
+      cursorEnd: true,
+    });
+    assert.deepEqual(stageSpec.args.slice(3), [
+      "/tmp/terminal-send.c",
+      "t1",
+      "/skill:writing ",
+      "0",
+      "0",
+      "--no-submit",
+      "--prepend",
+      "--cursor-end",
+    ]);
+    assert.match(stageSpec.args[1], /elif \[ "\$SUBMIT_FLAG" = "--submit" \]/);
+
+    const prependSendSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing ", {
+      cols: 120,
+      rows: 36,
+      submit: true,
+      prepend: true,
+      cursorEnd: true,
+    });
+    assert.deepEqual(prependSendSpec.args.slice(3), [
+      "/tmp/terminal-send.c",
+      "t1",
+      "/skill:writing ",
+      "120",
+      "36",
+      "--submit",
+      "--prepend",
+    ]);
 
     const warmSpec = model.buildFastSendWarmupExec("/tmp/terminal-send.c");
     assert.equal(warmSpec.command, "sh");
@@ -523,6 +554,103 @@ async function main() {
       } finally {
         spawnSync("hc", ["kill", catTerm], { stdio: "ignore", timeout: 3000 });
         rmSync(cacheRoot, { recursive: true, force: true });
+      }
+    });
+
+    test("terminal-send --prepend and --cursor-end preserve draft text on interactive bracketed-paste editor", () => {
+      // Minimal DEC 2004 line editor (Ctrl+A = line start, Ctrl+E = line end, Enter = print JSON line).
+      const editorScript = [
+        'process.stdin.setRawMode(true);',
+        'process.stdin.resume();',
+        'process.stdout.write("\\x1b[?2004hREADY\\r\\n");',
+        'let buf = "", cur = 0, rem = "";',
+        'function insert(s) { buf = buf.slice(0, cur) + s + buf.slice(cur); cur += s.length; }',
+        'process.stdin.on("data", (chunk) => {',
+        '  rem += chunk.toString("utf8");',
+        '  while (rem.length > 0) {',
+        '    if (rem.startsWith("\\x1b[200~")) {',
+        '      const end = rem.indexOf("\\x1b[201~", 6);',
+        '      if (end < 0) break;',
+        '      insert(rem.slice(6, end));',
+        '      rem = rem.slice(end + 6);',
+        '      process.stdout.write("\\x1b[0m");',
+        '      continue;',
+        '    }',
+        '    if (rem.startsWith("\\x1b")) { rem = rem.slice(1); continue; }',
+        '    const ch = rem[0]; rem = rem.slice(1);',
+        '    if (ch === "\\x01") { cur = 0; process.stdout.write("\\x1b[0m"); }',
+        '    else if (ch === "\\x05") { cur = buf.length; process.stdout.write("\\x1b[0m"); }',
+        '    else if (ch === "\\r" || ch === "\\n") {',
+        '      process.stdout.write("LINE:" + JSON.stringify(buf) + "\\r\\n");',
+        '      buf = ""; cur = 0;',
+        '    } else if (ch >= " ") { insert(ch); }',
+        '  }',
+        '});',
+      ].join("");
+
+      const edTerm = JSON.parse(
+        execFileSync("hc", ["run", "--bg", "--json", "--no-notify", "--rm", "--", "node", "-e", editorScript], {
+          encoding: "utf8",
+          timeout: 5000,
+        }),
+      ).address;
+
+      const waitForScreen = (needle, ms = 2500) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          const out = spawnSync("hc", ["read", edTerm], { encoding: "utf8", timeout: 2000 }).stdout || "";
+          if (out.includes(needle)) return out;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        return spawnSync("hc", ["read", edTerm], { encoding: "utf8", timeout: 2000 }).stdout || "";
+      };
+
+      try {
+        assert.ok(waitForScreen("READY").includes("READY"), "interactive editor must become ready");
+        const dims = JSON.parse(execFileSync("hc", ["get", edTerm, "--json"], { encoding: "utf8", timeout: 3000 }));
+        const baseArgs = ["--terminal", edTerm, "--cols", String(dims.cols), "--rows", String(dims.rows), "--json"];
+
+        // 1. Send skill while a draft is already in the input box -> submits "<skill> <draft>" in one prompt.
+        let r = spawnSync(compiledSender, [...baseArgs, "--text", "review this diff", "--no-submit"], { encoding: "utf8", timeout: 5000 });
+        assert.equal(r.status, 0, r.stderr);
+        r = spawnSync(compiledSender, [...baseArgs, "--text", "/skill:writing ", "--prepend", "--submit"], { encoding: "utf8", timeout: 5000 });
+        assert.equal(r.status, 0, r.stderr);
+        let meta = JSON.parse(r.stdout.trim());
+        assert.equal(meta.ok, true);
+        assert.equal(meta.bracketedPaste, true);
+        assert.equal(meta.prepend, true);
+        assert.equal(meta.cursorEnd, false);
+        assert.ok(
+          waitForScreen('LINE:"/skill:writing review this diff"').includes('LINE:"/skill:writing review this diff"'),
+          "prepend + submit must place skill before existing draft",
+        );
+
+        // 2. Insert skill while a draft is in the input box -> prepends skill, keeps draft, puts cursor at end.
+        r = spawnSync(compiledSender, [...baseArgs, "--text", "fix the bug", "--no-submit"], { encoding: "utf8", timeout: 5000 });
+        assert.equal(r.status, 0, r.stderr);
+        r = spawnSync(compiledSender, [...baseArgs, "--text", "/skill:testing ", "--no-submit", "--prepend", "--cursor-end"], { encoding: "utf8", timeout: 5000 });
+        assert.equal(r.status, 0, r.stderr);
+        meta = JSON.parse(r.stdout.trim());
+        assert.equal(meta.ok, true);
+        assert.equal(meta.prepend, true);
+        assert.equal(meta.cursorEnd, true);
+        // Simulate user continuing to type at the cursor and pressing Enter.
+        r = spawnSync(compiledSender, [...baseArgs, "--text", " now", "--submit"], { encoding: "utf8", timeout: 5000 });
+        assert.equal(r.status, 0, r.stderr);
+        assert.ok(
+          waitForScreen('LINE:"/skill:testing fix the bug now"').includes('LINE:"/skill:testing fix the bug now"'),
+          "insert with --prepend --cursor-end must prepend skill and return cursor to end of draft",
+        );
+
+        // 3. Send skill with an empty input box -> submits cleanly.
+        r = spawnSync(compiledSender, [...baseArgs, "--text", "/skill:declutter ", "--prepend", "--submit"], { encoding: "utf8", timeout: 5000 });
+        assert.equal(r.status, 0, r.stderr);
+        assert.ok(
+          waitForScreen('LINE:"/skill:declutter "').includes('LINE:"/skill:declutter "'),
+          "prepend + submit on empty input must submit skill cleanly",
+        );
+      } finally {
+        spawnSync("hc", ["kill", edTerm], { stdio: "ignore", timeout: 3000 });
       }
     });
   }

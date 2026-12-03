@@ -54,15 +54,17 @@ const DETAIL_VIEW_H = 424;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
 
-// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+S / Ctrl+U / Esc work while the search box is focused.
+// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+L / Ctrl+S / Ctrl+U / Esc work while the search box is focused.
 const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch > Input" },
+  { keystroke: "ctrl-l", action: "pilot_skill_detail", context: "PilotSearch > Input" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch > Input" },
   { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch > Input" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch > Input" },
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
+  { keystroke: "ctrl-l", action: "pilot_skill_detail", context: "PilotSearch" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch" },
   { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
@@ -199,6 +201,7 @@ export default class Pilot extends View {
     this.acting = false;
     this.lastBackAt = 0;
     this.lastTabAt = 0;
+    this.lastDetailAt = 0;
     this.lastSortAt = 0;
     this.lastUserFilterAt = 0;
 
@@ -240,7 +243,7 @@ export default class Pilot extends View {
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
-      this.pickCurrentSkill("detail", cx);
+      this.pickCurrentSkill("insert", cx);
     });
 
     this.sessionInput = InputState.new({ placeholder: "Search chats & transcripts…" });
@@ -732,21 +735,10 @@ export default class Pilot extends View {
     }
   }
 
-  // Stage text into the focused terminal's prompt without pressing Enter.
-  stageText(text, cx) {
-    if (!text) return;
-    if (this.acting) return;
-    this.acting = true;
-    cx.write_to_clipboard(text);
-    this.close();
-    if (this.target.pane) run("pane.focus", { pane: this.target.pane });
-    else if (this.target.terminal) run("pane.focus", { terminal: this.target.terminal });
-    run("terminal.paste");
-  }
-
-  // Send text + Enter immediately to the focused terminal via size-matched `hc attach`
-  // (bypassing `hc send`'s 3 s quiet wait, 60 s draft wait, and 5 s turn wait), with safe fallback to `hc send`.
-  sendText(text) {
+  // Deliver text to the focused terminal via size-matched `hc attach` (without touching the clipboard).
+  // Supports `--prepend` (Ctrl+A before paste), `--no-submit` + `--cursor-end` (Ctrl+E after paste),
+  // and `--submit` (Enter), with safe fallback to `hc send` on submit.
+  deliverText(text, { submit = true, prepend = false, cursorEnd = false } = {}) {
     if (!text) return;
     if (!this.target.terminal) {
       notify({ title: "No focused terminal", body: "Focus an agent terminal first.", level: "warning" });
@@ -758,12 +750,41 @@ export default class Pilot extends View {
     const t = this.target.terminal;
     const dims = resolveTerminalDimensions(terminals(), t);
     const sender = `${this.scriptsDir()}/terminal-send.c`;
-    const { command, args } = buildFastSendExec(sender, t, text, dims);
-    // Detached so closing the overlay never cancels the send.
+    const { command, args } = buildFastSendExec(sender, t, text, {
+      ...dims,
+      submit,
+      prepend,
+      cursorEnd,
+    });
+    // Detached so closing the overlay never cancels delivery.
     exec(command, args);
     this.close();
     if (this.target.pane) run("pane.focus", { pane: this.target.pane });
     else if (this.target.terminal) run("pane.focus", { terminal: t });
+  }
+
+  // Stage text into the focused terminal's prompt without pressing Enter.
+  stageText(text, _cx, opts = {}) {
+    this.deliverText(text, { submit: false, prepend: Boolean(opts.prepend), cursorEnd: Boolean(opts.cursorEnd) });
+  }
+
+  // Send text + Enter immediately to the focused terminal.
+  sendText(text, opts = {}) {
+    this.deliverText(text, { submit: true, prepend: Boolean(opts.prepend), cursorEnd: false });
+  }
+
+  // Prepend a skill trigger at column 0 of the terminal input, leaving any draft intact and cursor at end.
+  insertSkill(skill, cx) {
+    if (!skill) return;
+    const text = adapterFor(this.target.agent).skillText(skill.name);
+    this.stageText(text, cx, { prepend: true, cursorEnd: true });
+  }
+
+  // Prepend a skill trigger at column 0 and submit it together with any existing draft text.
+  sendSkill(skill) {
+    if (!skill) return;
+    const text = adapterFor(this.target.agent).skillText(skill.name);
+    this.sendText(text, { prepend: true });
   }
 
   launchDetachedBridge(subcommand, extraArgs = [], toast = null) {
@@ -955,6 +976,14 @@ export default class Pilot extends View {
     cx.notify();
   }
 
+  openCurrentSkillDetail(cx) {
+    const now = Date.now();
+    if (now - this.lastDetailAt < 50) return;
+    this.lastDetailAt = now;
+    if (this.mode !== "picker") return;
+    this.pickCurrentSkill("detail", cx);
+  }
+
   pickCurrentSkill(how, cx) {
     const list = this.filteredSkills();
     const skill = list[this.skillIndex];
@@ -971,12 +1000,11 @@ export default class Pilot extends View {
       this.openInFiles(skill.path);
       return;
     }
-    const text = adapterFor(this.target.agent).skillText(skill.name);
     if (how === "send") {
-      this.sendText(text.trim());
+      this.sendSkill(skill);
       return;
     }
-    this.stageText(text, cx);
+    this.insertSkill(skill, cx);
   }
 
   handleSkillDetailKey(e, cx) {
@@ -1030,9 +1058,8 @@ export default class Pilot extends View {
     }
     if (e.key === "enter") {
       cx.stop_propagation();
-      const text = adapterFor(this.target.agent).skillText(skill.name);
-      if (e.modifiers.platform || e.modifiers.control) this.sendText(text.trim());
-      else this.stageText(text, cx);
+      if (e.modifiers.platform || e.modifiers.control) this.sendSkill(skill);
+      else this.insertSkill(skill, cx);
     }
   }
 
@@ -1100,6 +1127,11 @@ export default class Pilot extends View {
     if (e.key === "enter" && e.modifiers.shift) {
       cx.stop_propagation();
       this.pickCurrentSkill("edit", cx);
+      return;
+    }
+    if (e.key === "l" && e.modifiers.control) {
+      cx.stop_propagation();
+      this.openCurrentSkillDetail(cx);
       return;
     }
     if (e.key === "s" && e.modifiers.control) {
@@ -1579,7 +1611,7 @@ export default class Pilot extends View {
               cx.notify();
               return;
             }
-            this.pickCurrentSkill("detail", cx);
+            this.pickCurrentSkill("insert", cx);
           })
           .child(
             div()
@@ -2299,10 +2331,30 @@ export default class Pilot extends View {
                   .hover((s) => s.opacity(0.88))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
-                    const text = adapterFor(this.target.agent).skillText(skill.name);
-                    this.stageText(text, cx);
+                    this.insertSkill(skill, cx);
                   })
                   .child("Insert"),
+              )
+              .child(
+                div()
+                  .id("detail-send-btn")
+                  .px(8)
+                  .py(4)
+                  .flex_none()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.input)
+                  .cursor_pointer()
+                  .text_size(11.5)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.sendSkill(skill);
+                  })
+                  .child("Send"),
               )
               .child(
                 div()
@@ -2433,6 +2485,10 @@ export default class Pilot extends View {
       .on_action("pilot_tab_prev", (_e, cx) => {
         cx.stop_propagation();
         this.stepTab(-1, cx);
+      })
+      .on_action("pilot_skill_detail", (_e, cx) => {
+        cx.stop_propagation();
+        this.openCurrentSkillDetail(cx);
       })
       .on_action("pilot_sort_next", (_e, cx) => {
         cx.stop_propagation();
@@ -2952,8 +3008,9 @@ export default class Pilot extends View {
     const hints =
       this.mode === "picker"
         ? [
-            ["↵", "read"],
+            ["↵", "insert"],
             ["⌘ ↵", "send"],
+            ["⌃ l", "read"],
             ["⌃ s", "sort"],
             ["⌃ u", "user only"],
             ["tab", "category"],
@@ -2995,7 +3052,7 @@ export default class Pilot extends View {
       .text_color(t.muted)
       .child(
         h_flex()
-          .gap(12)
+          .gap(10)
           .items_center()
           .children(
             hints.map(([keys, what]) =>

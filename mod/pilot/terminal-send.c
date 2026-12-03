@@ -300,6 +300,8 @@ int main(int argc, char **argv) {
   int cols = 0;
   int rows = 0;
   bool submit = true;
+  bool prepend = false;
+  bool cursor_end = false;
   bool fallback = false;
   bool want_json = false;
 
@@ -318,6 +320,10 @@ int main(int argc, char **argv) {
       submit = true;
     } else if (strcmp(argv[i], "--no-submit") == 0) {
       submit = false;
+    } else if (strcmp(argv[i], "--prepend") == 0) {
+      prepend = true;
+    } else if (strcmp(argv[i], "--cursor-end") == 0) {
+      cursor_end = true;
     } else if (strcmp(argv[i], "--fallback") == 0) {
       fallback = true;
     } else if (strcmp(argv[i], "--json") == 0) {
@@ -456,6 +462,20 @@ int main(int argc, char **argv) {
     bp = detect_bracketed_paste(paint.data, paint.len);
 
     size_t text_len = strlen(text);
+    if (prepend && text_len > 0) {
+      wrote_bytes = true;
+      if (!write_all(master_fd, "\x01", 1)) {
+        err_msg = "failed writing Ctrl+A";
+        goto finish_attach;
+      }
+      int key_wait_ms = is_remote ? 40 : 12;
+      struct pollfd pfd = { .fd = master_fd, .events = POLLIN };
+      if (poll(&pfd, 1, key_wait_ms) > 0 && (pfd.revents & POLLIN)) {
+        (void)read(master_fd, tmp, sizeof(tmp));
+        drain_available(master_fd, NULL, 1, 8);
+      }
+    }
+
     if (text_len > 0) {
       wrote_bytes = true;
       bool w_ok = true;
@@ -491,6 +511,21 @@ int main(int argc, char **argv) {
       }
       struct pollfd pfd = { .fd = master_fd, .events = POLLIN };
       if (poll(&pfd, 1, flush_timeout_ms) > 0 && (pfd.revents & POLLIN)) {
+        (void)read(master_fd, tmp, sizeof(tmp));
+      }
+    } else if (cursor_end && text_len > 0) {
+      struct pollfd pfd = { .fd = master_fd, .events = POLLIN };
+      if (poll(&pfd, 1, echo_timeout_ms) > 0 && (pfd.revents & POLLIN)) {
+        (void)read(master_fd, tmp, sizeof(tmp));
+        drain_available(master_fd, NULL, 1, 15);
+      }
+      wrote_bytes = true;
+      if (!write_all(master_fd, "\x05", 1)) {
+        err_msg = "failed writing Ctrl+E";
+        goto finish_attach;
+      }
+      struct pollfd pfd2 = { .fd = master_fd, .events = POLLIN };
+      if (poll(&pfd2, 1, flush_timeout_ms) > 0 && (pfd2.revents & POLLIN)) {
         (void)read(master_fd, tmp, sizeof(tmp));
       }
     } else {
@@ -544,6 +579,10 @@ finish_attach:
     print_json_str(terminal);
     fputs(",\"bracketedPaste\":", stdout);
     fputs(bp ? "true" : "false", stdout);
+    fputs(",\"prepend\":", stdout);
+    fputs(prepend ? "true" : "false", stdout);
+    fputs(",\"cursorEnd\":", stdout);
+    fputs((!submit && cursor_end) ? "true" : "false", stdout);
     printf(",\"paintBytes\":%zu,\"cols\":%d,\"rows\":%d", paint.len, cols, rows);
     printf(",\"attachMs\":%.2f,\"pasteMs\":%.2f,\"submitMs\":%.2f,\"totalMs\":%.2f",
            attach_ms, paste_ms, submit_ms, total_ms);

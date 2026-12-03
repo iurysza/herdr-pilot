@@ -47,7 +47,7 @@ Two layers intercept `Tab`, `Shift+Tab` and `Esc` before a view's `on_key_down` 
 On open, Pilot inspects `focused()` terminal metadata and foreground process arguments via `hc`, then maps the terminal through `detectAgent()` to one of 6 harness adapters (`pi`, `claude`, `codex`, `agy`, `cursor`, `opencode`) or the shell fallback:
 
 - Skill discovery scans project skill directories first and global directories second, deduplicating by skill name and parsing YAML frontmatter (`description`, `metadata.category`) in `parseSkillFrontmatter()`.
-- Skill insertion formats the harness-specific trigger (`/skill:<name> `, `/<name> ` or `$<name> `) and sends it to the focused terminal without newline (`Enter`) or with newline (`Cmd+Enter`).
+- Skill insertion formats the harness-specific trigger (`/skill:<name> `, `/<name> ` or `$<name> `) and delivers it through the auto-compiled C helper (`terminal-send.c` over size-matched `hc attach`) with `--prepend` (`Ctrl+A` before paste): `Enter` inserts without submitting (`--no-submit --prepend --cursor-end`, preserving any draft and returning the cursor to the end without touching the clipboard) and `Cmd+Enter` prepends and submits (`--submit --prepend`), sending `<skill> <existing draft>` as one prompt.
 - Resume launches the harness-specific CLI argv (`resumeArgv()`) inside a new tab (`Enter`) or right split (`Shift+Enter`).
 
 ## Skills and usage stats

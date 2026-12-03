@@ -860,26 +860,36 @@ export function resolveTerminalDimensions(terminalsList, terminalAddress) {
 }
 
 // Build detached shell exec args for fast interactive terminal delivery via auto-compiled C helper
-// (with safe fallback to `hc send` if `cc` is unavailable or compile/attach fails).
-export function buildFastSendExec(sourcePath, terminal, text, { cols = 0, rows = 0, submit = true } = {}) {
+// (with safe fallback to `hc send` on submit if `cc` is unavailable or compile/attach fails).
+export function buildFastSendExec(
+  sourcePath,
+  terminal,
+  text,
+  { cols = 0, rows = 0, submit = true, prepend = false, cursorEnd = false } = {},
+) {
   const submitFlag = submit ? "--submit" : "--no-submit";
+  const extraFlags = [];
+  if (prepend) extraFlags.push("--prepend");
+  if (!submit && cursorEnd) extraFlags.push("--cursor-end");
   const script = [
     'trap "" HUP',
+    'SRC="$1"; TERM_ID="$2"; TEXT="$3"; COLS="$4"; ROWS="$5"; SUBMIT_FLAG="$6"',
+    'shift 6',
     'CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/pilot"',
     'BIN="$CACHE/terminal-send"',
-    'if [ -f "$1" ] && { [ ! -x "$BIN" ] || [ "$1" -nt "$BIN" ]; }; then',
+    'if [ -f "$SRC" ] && { [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; }; then',
     '  mkdir -p "$CACHE" 2>/dev/null || true',
     '  TMP="$BIN.$$"',
-    '  if cc -O2 -o "$TMP" "$1" 2>/dev/null || cc -O2 -o "$TMP" "$1" -lutil 2>/dev/null; then',
+    '  if cc -O2 -o "$TMP" "$SRC" 2>/dev/null || cc -O2 -o "$TMP" "$SRC" -lutil 2>/dev/null; then',
     '    mv -f "$TMP" "$BIN" 2>/dev/null || rm -f "$TMP"',
     '  else',
     '    rm -f "$TMP" 2>/dev/null || true',
     '  fi',
     'fi',
     'if [ -x "$BIN" ]; then',
-    '  "$BIN" --terminal "$2" --text "$3" --cols "$4" --rows "$5" "$6" --fallback >/dev/null 2>&1 </dev/null &',
-    'else',
-    '  hc send "$2" "$3" >/dev/null 2>&1 </dev/null &',
+    '  "$BIN" --terminal "$TERM_ID" --text "$TEXT" --cols "$COLS" --rows "$ROWS" "$SUBMIT_FLAG" "$@" --fallback >/dev/null 2>&1 </dev/null &',
+    'elif [ "$SUBMIT_FLAG" = "--submit" ]; then',
+    '  hc send "$TERM_ID" "$TEXT" >/dev/null 2>&1 </dev/null &',
     'fi',
   ].join("\n");
   return {
@@ -894,6 +904,7 @@ export function buildFastSendExec(sourcePath, terminal, text, { cols = 0, rows =
       String(Number.isInteger(cols) && cols > 0 ? cols : 0),
       String(Number.isInteger(rows) && rows > 0 ? rows : 0),
       submitFlag,
+      ...extraFlags,
     ],
   };
 }
