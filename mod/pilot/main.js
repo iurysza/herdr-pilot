@@ -54,17 +54,17 @@ const DETAIL_VIEW_H = 424;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
 
-// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+L / Ctrl+S / Ctrl+U / Esc work while the search box is focused.
+// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+E / Ctrl+S / Ctrl+U / Esc work while the search box is focused.
 const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch > Input" },
-  { keystroke: "ctrl-l", action: "pilot_skill_detail", context: "PilotSearch > Input" },
+  { keystroke: "ctrl-e", action: "pilot_skill_edit", context: "PilotSearch > Input" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch > Input" },
   { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch > Input" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch > Input" },
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
-  { keystroke: "ctrl-l", action: "pilot_skill_detail", context: "PilotSearch" },
+  { keystroke: "ctrl-e", action: "pilot_skill_edit", context: "PilotSearch" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch" },
   { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
@@ -201,7 +201,7 @@ export default class Pilot extends View {
     this.acting = false;
     this.lastBackAt = 0;
     this.lastTabAt = 0;
-    this.lastDetailAt = 0;
+    this.lastEditAt = 0;
     this.lastSortAt = 0;
     this.lastUserFilterAt = 0;
 
@@ -243,7 +243,7 @@ export default class Pilot extends View {
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
-      this.pickCurrentSkill("insert", cx);
+      this.pickCurrentSkill("detail", cx);
     });
 
     this.sessionInput = InputState.new({ placeholder: "Search chats & transcripts…" });
@@ -976,12 +976,12 @@ export default class Pilot extends View {
     cx.notify();
   }
 
-  openCurrentSkillDetail(cx) {
+  editCurrentSkill(cx) {
     const now = Date.now();
-    if (now - this.lastDetailAt < 50) return;
-    this.lastDetailAt = now;
+    if (now - this.lastEditAt < 50) return;
+    this.lastEditAt = now;
     if (this.mode !== "picker") return;
-    this.pickCurrentSkill("detail", cx);
+    this.pickCurrentSkill("edit", cx);
   }
 
   pickCurrentSkill(how, cx) {
@@ -1046,7 +1046,7 @@ export default class Pilot extends View {
       this.scrollDetail(this.detailScrollCount(), cx);
       return;
     }
-    if ((plain && e.key === "e") || (e.key === "enter" && e.modifiers.shift)) {
+    if ((plain && e.key === "e") || (e.modifiers.control && e.key === "e")) {
       cx.stop_propagation();
       this.openInEditor(skill);
       return;
@@ -1126,12 +1126,12 @@ export default class Pilot extends View {
     }
     if (e.key === "enter" && e.modifiers.shift) {
       cx.stop_propagation();
-      this.pickCurrentSkill("edit", cx);
+      this.pickCurrentSkill("insert", cx);
       return;
     }
-    if (e.key === "l" && e.modifiers.control) {
+    if (e.key === "e" && e.modifiers.control) {
       cx.stop_propagation();
-      this.openCurrentSkillDetail(cx);
+      this.editCurrentSkill(cx);
       return;
     }
     if (e.key === "s" && e.modifiers.control) {
@@ -1611,7 +1611,7 @@ export default class Pilot extends View {
               cx.notify();
               return;
             }
-            this.pickCurrentSkill("insert", cx);
+            this.pickCurrentSkill("detail", cx);
           })
           .child(
             div()
@@ -2486,9 +2486,9 @@ export default class Pilot extends View {
         cx.stop_propagation();
         this.stepTab(-1, cx);
       })
-      .on_action("pilot_skill_detail", (_e, cx) => {
+      .on_action("pilot_skill_edit", (_e, cx) => {
         cx.stop_propagation();
-        this.openCurrentSkillDetail(cx);
+        this.editCurrentSkill(cx);
       })
       .on_action("pilot_sort_next", (_e, cx) => {
         cx.stop_propagation();
@@ -3008,19 +3008,20 @@ export default class Pilot extends View {
     const hints =
       this.mode === "picker"
         ? [
-            ["↵", "insert"],
+            ["↵", "open"],
+            ["⇧ ↵", "insert"],
             ["⌘ ↵", "send"],
-            ["⌃ l", "read"],
+            ["⌃ e", "edit"],
             ["⌃ s", "sort"],
-            ["⌃ u", "user only"],
-            ["tab", "category"],
+            ["⌃ u", "user"],
+            ["tab", "cat"],
             ["esc", "back"],
           ]
         : this.mode === "skill-detail"
           ? [
-              ["↵", "insert"],
+              ["⇧ ↵", "insert"],
               ["⌘ ↵", "send"],
-              ["e", "edit"],
+              ["⌃ e", "edit"],
               ["o", "open"],
               ["j/k", "scroll"],
               ["esc", "back"],
@@ -3052,7 +3053,7 @@ export default class Pilot extends View {
       .text_color(t.muted)
       .child(
         h_flex()
-          .gap(10)
+          .gap(8)
           .items_center()
           .children(
             hints.map(([keys, what]) =>

@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 - Single-key chords work straight from the home menu, alongside arrow keys, `Ctrl+H/J/K/L`, `Ctrl+N/P` and Vim `h/j/k/l` where no chord claims the key. `Esc` steps back one screen and closes from home.
-- **Skills** (`k`) fuzzy-searches project and global skill folders with rendered Markdown previews and an auto-centering category bar (`Tab` / `Shift+Tab`). From both the list and the detail view, `Enter` prepends the skill trigger to the start of the focused terminal's input field (keeping any draft text intact and returning the cursor to the end without touching your clipboard) and `Cmd+Enter` prepends the skill trigger and submits it together with any existing draft. Press `Ctrl+L` (or click `Read`) to open the scrollable full-width detail view (`j`/`k` scrolls, `Esc` steps back), `Ctrl+O` to open in Herdr Files, or `Shift+Enter` to open `$EDITOR` (terminal editors inside a Herdr floating overlay, GUI editors like VS Code, Cursor or Zed directly).
+- **Skills** (`k`) fuzzy-searches project and global skill folders with rendered Markdown previews and an auto-centering category bar (`Tab` / `Shift+Tab`). `Enter` opens the scrollable full-width detail view (`j`/`k` scrolls, `Esc` steps back). From both the list and the detail view, `Shift+Enter` (and `Enter` in detail view) prepends the skill trigger to the start of the focused terminal's input field (keeping any draft text intact and returning the cursor to the end without touching your clipboard), `Cmd+Enter` prepends the skill trigger and submits it together with any existing draft, `Ctrl+E` (or `e` in detail view) opens `$EDITOR` (terminal editors inside a Herdr floating overlay, GUI editors like VS Code, Cursor or Zed directly), and `Ctrl+O` opens in Herdr Files.
 - **Chats** (`c`) runs BM25 full-text search across all 6 harnesses from `~/.cache/pilot/sessions.sqlite` (using Node's built-in `node:sqlite`, no external packages or background daemon). `Tab` / `Shift+Tab` cycles scope (folder, harness, all chats), `Enter` resumes in a new tab and `Shift+Enter` splits right.
 - **Plannotator** (`r`, `a`, `p`) spawns a detached bridge (`plannotator-bridge.mjs`) so closing the Herdr overlay never interrupts a browser review or annotation session. Returned feedback posts back to the focused terminal via `hc send`.
 
@@ -52,7 +52,7 @@ flowchart LR
 | Key | Action | Details |
 | --- | --- | --- |
 | `Cmd+Shift+K` | Open Pilot | Opens the overlay for the focused terminal |
-| `k` | Skills | Fuzzy search with `Tab` / `Shift+Tab` categories and Markdown preview. `Enter` prepends skill into input (keeping draft), `Cmd+Enter` prepends and sends with draft, `Ctrl+L` opens scrollable detail view, `Shift+Enter` `$EDITOR`, `Ctrl+O` Herdr Files |
+| `k` | Skills | Fuzzy search with `Tab` / `Shift+Tab` categories and Markdown preview. `Enter` opens scrollable detail view, `Shift+Enter` prepends skill into input (keeping draft), `Cmd+Enter` prepends and sends with draft, `Ctrl+E` `$EDITOR`, `Ctrl+O` Herdr Files |
 | `c` | Chats | Full-text BM25 search with highlighted snippets, `Tab` / `Shift+Tab` scope cycling, `Enter` resume in new tab, `Shift+Enter` split right |
 | `r` | Review | Launches `plannotator review --json` for the focused workspace |
 | `a` | Annotate last | Extracts the latest assistant reply and runs `plannotator annotate-last --stdin --json` |
