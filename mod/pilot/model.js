@@ -483,10 +483,11 @@ export function layoutStrip(widths, activeIndex, viewportW, gap = 6) {
 }
 
 // Home chord menu definition.
-export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
+export function buildHomeSections(agentId, { skillCount = 0, machine = null } = {}) {
   const adapter = adapterFor(agentId);
   const sess = adapter.session;
   const hasAgent = agentId !== "shell";
+  const handoffBlocked = !hasAgent ? "no agent session" : machine ? "local sessions only" : "";
 
   return [
     {
@@ -568,6 +569,15 @@ export function buildHomeSections(agentId, { skillCount = 0 } = {}) {
             { key: "n", label: "New session", description: sess.new ?? "not mapped", disabled: !sess.new, kind: "action", action: { type: "send", text: sess.new } },
             { key: "c", label: "Compact", description: sess.compact ?? "not mapped", disabled: !sess.compact, kind: "action", action: { type: "send", text: sess.compact } },
             { key: "q", label: "Exit agent", description: sess.quit ?? "not mapped", disabled: !sess.quit, kind: "action", action: { type: "send", text: sess.quit } },
+            {
+              key: "o",
+              label: "Handoff",
+              description: handoffBlocked || "split; ⇧ tab",
+              kind: "handoff",
+              placement: "split",
+              shiftPlacement: "tab",
+              disabled: Boolean(handoffBlocked),
+            },
           ],
         },
       ],
@@ -933,3 +943,343 @@ export function buildFastSendWarmupExec(sourcePath) {
 
 
 
+
+// ---- Handoff (pure) ----
+// Algorithmic (no LLM) context transfer from the focused agent session to a new one, in any of the 6 harnesses.
+
+export const HANDOFF_TARGETS = ["pi", "claude", "codex", "agy", "cursor", "opencode"];
+export const DEFAULT_HANDOFF_GOAL = "Continue from the previous session and pick up the next sensible step.";
+export const HANDOFF_PROMPT_CAP = 12 * 1024;
+const HANDOFF_BLOCK_CAP = 2048;
+const HANDOFF_CODEX_NOISE = /^\s*(?:# AGENTS\.md instructions|<recommended_plugins>|<environment_context>|<INSTRUCTIONS>|<permissions instructions>|<collaboration_mode>|<turn_aborted>|<user_instructions>)/;
+const HANDOFF_CLAUDE_NOISE = /^\s*(?:<local-command-stdout>|<local-command-caveat>|<command-name>|<command-message>|Caveat: The messages below)/;
+const PATH_KEYS = ["path", "file_path", "filePath", "file", "notebook_path", "target_file", "TargetFile", "AbsolutePath", "targetFile"];
+
+export function normalizeHandoffGoal(goal) {
+  const g = String(goal ?? "").trim();
+  return g || DEFAULT_HANDOFF_GOAL;
+}
+
+// Pick the handoff placement for a chord: Shift + letter uses the row's shift placement.
+export function menuChordHit(rows, keyChar, { shift = false } = {}) {
+  if (!keyChar || !/^[a-zA-Z]$/.test(keyChar)) return null;
+  const ch = keyChar.toLowerCase();
+  const row = (rows ?? []).find((r) => !r.isSection && !r.disabled && r.key === ch);
+  if (!row) return null;
+  if (shift) return row.shiftPlacement ? { row, placement: row.shiftPlacement } : null;
+  return { row, placement: row.placement ?? null };
+}
+
+function unquoteArg(v) {
+  if (typeof v !== "string") return v;
+  const s = v.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try { return JSON.parse(s); } catch { return s.slice(1, -1); }
+  }
+  return s;
+}
+
+// Touched file paths from one tool call's arguments (object or JSON string), plus apply_patch headers.
+export function filesFromToolArgs(args) {
+  let a = args;
+  if (typeof a === "string") {
+    const patch = [...a.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((m) => m[1].trim());
+    if (patch.length) return patch;
+    try { a = JSON.parse(a); } catch { return []; }
+  }
+  if (!a || typeof a !== "object") return [];
+  const out = [];
+  for (const k of PATH_KEYS) {
+    const v = unquoteArg(a[k]);
+    if (typeof v === "string" && v && !v.includes("\n") && v.length < 400) out.push(v);
+  }
+  if (!out.length && typeof a.input === "string") return filesFromToolArgs(a.input);
+  return out;
+}
+
+// Pi sessions are trees; follow parentId from the last entry so abandoned branches are dropped.
+function piActiveBranch(rows) {
+  const byId = new Map();
+  let last = null;
+  for (const o of rows) {
+    if (o && typeof o.id === "string") { byId.set(o.id, o); last = o; }
+  }
+  if (!last || !rows.some((o) => o && "parentId" in o)) return rows;
+  const path = [];
+  const seen = new Set();
+  for (let cur = last; cur && !seen.has(cur.id); cur = cur.parentId ? byId.get(cur.parentId) : null) {
+    seen.add(cur.id);
+    path.push(cur);
+  }
+  return path.reverse();
+}
+
+// Like textFromContent, but also keeps Codex `input_text` user blocks.
+function turnText(content) {
+  if (!Array.isArray(content)) return textFromContent(content);
+  return content
+    .filter((b) => b && (typeof b === "string" || ((b.type === "text" || b.type === "output_text" || b.type === "input_text") && typeof b.text === "string")))
+    .map((b) => (typeof b === "string" ? b : b.text))
+    .join("\n")
+    .trim();
+}
+
+function parseJsonl(raw) {
+  const rows = [];
+  for (const line of String(raw ?? "").split("\n")) {
+    if (!line.startsWith("{")) continue;
+    try { rows.push(JSON.parse(line)); } catch { /* partial line */ }
+  }
+  return rows;
+}
+
+// Normalize a raw transcript into ordered turns: [{ role: "user"|"assistant"|"summary", text, files }].
+// Tool output is dropped; consecutive same-role turns are merged.
+export function normalizeTurns(agent, raw) {
+  const turns = [];
+  const push = (role, text, files = []) => {
+    const t = typeof text === "string" ? text.trim() : "";
+    if (!t && !files.length) return;
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === role && role !== "summary") {
+      if (t) prev.text = prev.text ? `${prev.text}\n\n${t}` : t;
+      prev.files.push(...files);
+      return;
+    }
+    turns.push({ role, text: t, files: [...files] });
+  };
+  const addFiles = (files) => {
+    if (!files.length) return;
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === "assistant") prev.files.push(...files);
+    else turns.push({ role: "assistant", text: "", files: [...files] });
+  };
+  let rows = parseJsonl(raw);
+
+  if (agent === "pi") {
+    rows = piActiveBranch(rows);
+    for (const o of rows) {
+      if (o.type === "compaction" && typeof o.summary === "string") { push("summary", o.summary); continue; }
+      if (o.type !== "message" || !o.message) continue;
+      const m = o.message;
+      if (m.role === "user") push("user", turnText(m.content));
+      else if (m.role === "assistant") {
+        push("assistant", turnText(m.content));
+        if (Array.isArray(m.content)) {
+          for (const b of m.content) {
+            if (b && (b.type === "toolCall" || b.type === "tool_use")) addFiles(filesFromToolArgs(b.arguments ?? b.input));
+          }
+        }
+      }
+    }
+  } else if (agent === "claude") {
+    for (const o of rows) {
+      if ((o.type !== "user" && o.type !== "assistant") || o.isSidechain || !o.message) continue;
+      const content = o.message.content;
+      if (o.type === "user") {
+        if (o.isCompactSummary) { push("summary", turnText(content)); continue; }
+        if (o.isMeta) continue;
+        if (Array.isArray(content) && content.some((b) => b?.type === "tool_result")) continue;
+        const txt = turnText(content);
+        if (HANDOFF_CLAUDE_NOISE.test(txt)) continue;
+        push("user", txt);
+      } else {
+        push("assistant", turnText(content));
+        if (Array.isArray(content)) {
+          for (const b of content) if (b?.type === "tool_use") addFiles(filesFromToolArgs(b.input));
+        }
+      }
+    }
+  } else if (agent === "codex") {
+    const hasEvents = rows.some((o) => o.type === "event_msg" && (o.payload?.type === "user_message" || o.payload?.type === "agent_message"));
+    for (const o of rows) {
+      const p = o.payload ?? {};
+      if (o.type === "event_msg" && hasEvents) {
+        if (p.type === "user_message" && !HANDOFF_CODEX_NOISE.test(p.message ?? "")) push("user", p.message);
+        else if (p.type === "agent_message") push("assistant", p.message);
+      } else if (o.type === "response_item") {
+        if (p.type === "message" && !hasEvents && (p.role === "user" || p.role === "assistant")) {
+          const txt = turnText(p.content);
+          if (!HANDOFF_CODEX_NOISE.test(txt)) push(p.role, txt);
+        } else if (p.type === "function_call") addFiles(filesFromToolArgs(p.arguments));
+        else if (p.type === "custom_tool_call" && p.name === "apply_patch") addFiles(filesFromToolArgs(p.input));
+      } else if (o.type === "compacted" && typeof p.message === "string") push("summary", p.message);
+    }
+  } else if (agent === "agy") {
+    for (const o of rows) {
+      if (o.type === "USER_INPUT" && typeof o.content === "string") {
+        const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(o.content);
+        push("user", m ? m[1] : o.content);
+      } else if (o.type === "PLANNER_RESPONSE") {
+        if (typeof o.content === "string") push("assistant", o.content);
+        if (Array.isArray(o.tool_calls)) for (const tc of o.tool_calls) addFiles(filesFromToolArgs(tc?.args ?? tc?.arguments));
+      }
+    }
+  } else if (agent === "cursor") {
+    for (const o of rows) {
+      if ((o.role !== "user" && o.role !== "assistant") || !o.message) continue;
+      const txt = turnText(o.message.content);
+      if (o.role === "user") {
+        if (txt.trimStart().startsWith('[{"role":"system"')) continue;
+        const m = /<user_query>\s*([\s\S]*?)\s*<\/user_query>/.exec(txt);
+        push("user", m ? m[1] : txt);
+      } else {
+        push("assistant", txt);
+        if (Array.isArray(o.message.content)) {
+          for (const b of o.message.content) if (b?.type === "tool_use") addFiles(filesFromToolArgs(b.input));
+        }
+      }
+    }
+  } else if (agent === "opencode") {
+    // Rows exported by handoff.mjs: { oc_type: "user"|"assistant"|"part", data }.
+    let role = null;
+    for (const o of rows) {
+      const d = o.data ?? {};
+      if (o.oc_type === "user" || o.oc_type === "assistant") {
+        role = o.oc_type;
+        const txt = typeof d.text === "string" ? d.text : turnText(d.content);
+        push(role, txt);
+        if (Array.isArray(d.content)) {
+          for (const b of d.content) if (b?.type === "tool") addFiles(filesFromToolArgs(b.state?.input ?? b.input));
+        }
+      } else if (o.oc_type === "part" && role) {
+        if (d.type === "text") push(role, d.text);
+        else if (d.type === "tool") addFiles(filesFromToolArgs(d.state?.input));
+      }
+    }
+  }
+  for (const t of turns) t.files = [...new Set(t.files)];
+  return turns;
+}
+
+// Pi's redact regex (pi-vcc, MIT) plus common token shapes.
+const REDACT_KV = /(?:sshpass\s+-p\s*'[^']*'|sshpass\s+-p\s*"[^"]*"|sshpass\s+-p\s*\S+|password[=:]\s*\S+|api[_-]?key[=:]\s*\S+|secret[=:]\s*\S+|token[=:]\s*[A-Za-z0-9_\-.]{8,}|-i\s+\S+\.pem\b)/gi;
+const REDACT_TOKENS = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{20,}|\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})/g;
+
+export function redact(text) {
+  return String(text ?? "")
+    .replace(REDACT_KV, (match) => `${match.split(/[=:\s]+/)[0]} [REDACTED]`)
+    .replace(REDACT_TOKENS, (match) => (match.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]"));
+}
+
+function capBlock(text, cap) {
+  if (!cap || text.length <= cap) return text;
+  const head = Math.floor(cap * 0.65);
+  const tail = Math.floor(cap * 0.3);
+  return `${text.slice(0, head)}\n[… ${text.length - head - tail} chars cut …]\n${text.slice(-tail)}`;
+}
+
+// Render turns as `[user]` / `[assistant]` blocks, cap each block, then redact.
+export function renderTranscript(turns, { blockCap = HANDOFF_BLOCK_CAP } = {}) {
+  return (turns ?? [])
+    .filter((t) => t.text)
+    .map((t) => redact(`[${t.role}]\n${capBlock(t.text.replace(/\n{3,}/g, "\n\n"), blockCap)}`))
+    .join("\n\n");
+}
+
+export function workingFiles(turns, max = 10) {
+  const out = [];
+  const seen = new Set();
+  for (let i = (turns ?? []).length - 1; i >= 0 && out.length < max; i--) {
+    const files = turns[i].files ?? [];
+    for (let j = files.length - 1; j >= 0 && out.length < max; j--) {
+      if (seen.has(files[j])) continue;
+      seen.add(files[j]);
+      out.push(files[j]);
+    }
+  }
+  return out;
+}
+
+export function parseGitPorcelain(raw, branch = "") {
+  const staged = [], modified = [], untracked = [];
+  for (const line of String(raw ?? "").split("\n")) {
+    if (line.length < 4) continue;
+    const idx = line[0], wt = line[1], file = line.slice(3);
+    if (idx === "?" && wt === "?") { untracked.push(file); continue; }
+    if (idx !== " " && idx !== "?") staged.push(file);
+    if (wt !== " " && wt !== "?") modified.push(file);
+  }
+  return { branch: String(branch ?? "").trim(), staged, modified, untracked };
+}
+
+export function formatGitState(git) {
+  if (!git) return "";
+  const list = (xs) => `${xs.slice(0, 10).join(", ")}${xs.length > 10 ? ` (+${xs.length - 10} more)` : ""}`;
+  const lines = [];
+  if (git.branch) lines.push(`Branch: ${git.branch}`);
+  if (git.staged.length) lines.push(`Staged: ${list(git.staged)}`);
+  if (git.modified.length) lines.push(`Modified (unstaged): ${list(git.modified)}`);
+  if (git.untracked.length) lines.push(`Untracked: ${git.untracked.length} file(s)`);
+  if (!git.staged.length && !git.modified.length && !git.untracked.length) lines.push("Working tree clean");
+  return lines.join("\n");
+}
+
+const utf8Len = (s) => new TextEncoder().encode(s).length;
+
+function handoffHeader(ctx) {
+  const src = AGENTS[ctx.source]?.label ?? ctx.source;
+  const parts = [normalizeHandoffGoal(ctx.goal)];
+  parts.push(`\n**Handoff from:** ${src}${ctx.sessionRef ? ` session \`${ctx.sessionRef}\`` : ""}`);
+  if (ctx.artifactPath) {
+    parts.push(`**Handoff artifact:** \`${ctx.artifactPath}\`. It holds the full redacted transcript; read it when the summary below is not enough.`);
+  }
+  parts.push(
+    "\n## Instructions\n\n**FIRST STEP: Before doing ANY work, read the context below."
+    + " Identify the key decisions, agreements and chosen approach from the previous session."
+    + " State them back briefly, then proceed with the goal."
+    + " Honor previous decisions unless the user explicitly changes direction."
+    + " Pay special attention to [user] entries: that is where decisions are. Do not redo work already completed.**",
+  );
+  const git = formatGitState(ctx.git);
+  if (git) parts.push(`\n## Git state\n\n${git}`);
+  if (ctx.workingFiles?.length) {
+    parts.push(`\n## Current working files (most recently touched)\n\n${ctx.workingFiles.map((f) => `- ${f}`).join("\n")}`);
+  }
+  return redact(parts.join("\n"));
+}
+
+// Launch prompt: header + newest turns that fit in `cap` bytes (oldest dropped first).
+export function buildHandoffPrompt(ctx, { cap = HANDOFF_PROMPT_CAP, blockCap = HANDOFF_BLOCK_CAP } = {}) {
+  const header = handoffHeader(ctx);
+  const title = "\n\n## Context from previous session\n\n";
+  const turns = (ctx.turns ?? []).filter((t) => t.text);
+  let budget = cap - utf8Len(header) - utf8Len(title) - 120;
+  const kept = [];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const block = renderTranscript([turns[i]], { blockCap });
+    const size = utf8Len(block) + 2;
+    if (size > budget) break;
+    kept.unshift(block);
+    budget -= size;
+  }
+  const dropped = turns.length - kept.length;
+  const note = dropped > 0
+    ? `[… ${dropped} earlier turn${dropped === 1 ? "" : "s"} omitted; read the handoff artifact for them …]\n\n`
+    : "";
+  return `${header}${title}${note}${kept.join("\n\n")}`.trimEnd();
+}
+
+// Full artifact: header + whole transcript with a looser per-block cap.
+export function buildHandoffArtifact(ctx) {
+  return `${handoffHeader({ ...ctx, artifactPath: "" })}\n\n## Full transcript\n\n${renderTranscript(ctx.turns, { blockCap: 16 * 1024 })}\n`;
+}
+
+export function handoffArtifactName(isoStamp, source, target) {
+  return `${String(isoStamp).replace(/[:.]/g, "-").slice(0, 19)}-${source}-to-${target}.md`;
+}
+
+// Interactive launch argv with folder trust pre-set (verified against each CLI's --help, 4 Dec 2026).
+// Never print mode. `--` keeps a prompt that starts with `-` from being read as a flag.
+export function handoffArgv(target, dir, prompt) {
+  const p = String(prompt ?? "");
+  switch (target) {
+    case "pi": return ["pi", "--approve", "--", p];
+    case "claude": return ["claude", "--", p]; // trust via ~/.claude.json, written by handoff.mjs
+    case "codex": return ["codex", "-c", `projects.${JSON.stringify(dir)}.trust_level="trusted"`, "--", p];
+    case "agy": return ["agy", "--settings", JSON.stringify({ trustedWorkspaces: [dir] }), "-i", p];
+    case "cursor": return ["agent", "--trust", "--", p];
+    case "opencode": return ["opencode", "--prompt", p];
+    default: return null;
+  }
+}

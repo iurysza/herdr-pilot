@@ -19,6 +19,7 @@ flowchart TB
     Index["mod/pilot/session-index.mjs<br/>node:sqlite FTS5 incremental indexer & query"]
     Extract["mod/pilot/session-extract.mjs<br/>6-harness last-assistant-reply extractor"]
     Bridge["mod/pilot/plannotator-bridge.mjs<br/>Detached review/annotate runner -> hc send"]
+    Handoff["mod/pilot/handoff.mjs<br/>Transcript -> redacted artifact + launch argv"]
     Cli["bin/pilot-sessions<br/>Standalone JSON CLI wrapper"]
   end
 
@@ -28,11 +29,13 @@ flowchart TB
   Main -->|"exec node"| Index
   Main -->|"exec node"| Extract
   Main -->|"detached spawn"| Bridge
+  Main -->|"exec node"| Handoff
+  Handoff --> Extract
   Cli --> Index
   Index --> DB
 ```
 
-`mod/pilot/model.js` imports no `herdr` or `gpui-kit` APIs so `mod/pilot/check-pilot.cjs` runs all 19 checks directly in Node.
+`mod/pilot/model.js` imports no `herdr` or `gpui-kit` APIs so `mod/pilot/check-pilot.cjs` runs its checks directly in Node.
 
 ## Host key routing
 
@@ -83,10 +86,26 @@ Pilot does not call a harness skill API. It reads skill files and local transcri
 - **Smart `$EDITOR` dispatch**: `parseEditorCommand()` splits flags and quoted paths from `$EDITOR` / `$VISUAL` (probing `zsh -lc` if unset in the GUI environment). `isTerminalEditor()` opens terminal editors inside Herdr's floating `terminal.peek` overlay and launches GUI editors (VS Code, Cursor, Zed, Sublime Text) directly so `terminal.peek` never hangs on an immediately exiting launcher. If both variables are empty on macOS, Pilot falls back to installed GUI editors, then `nvim`, then `open`.
 - **Detached Plannotator bridge**: `plannotator-bridge.mjs` runs `plannotator review --json` or `plannotator annotate-last --stdin --json` detached from the overlay lifecycle. `parsePlannotatorOutput()` distinguishes dismissed, bare approved, annotated and approval-with-notes responses before delivering feedback to the original terminal via `hc send`.
 
+## Session handoff
+
+`Session → Handoff` (`s o` opens in a split, `s ⇧O` in a new tab) starts a fresh session that continues the focused one, in the same or a different harness. The view has an optional goal input and six target chips (Tab cycles, default is the current harness). Enter uses the chosen placement; ⇧Enter uses the other one.
+
+`handoff.mjs prepare --terminal <t> --target <h> --goal <g> --cwd <dir>` does the work outside the overlay:
+
+1. Resolves the transcript with `resolveTerminalSession()` from `session-extract.mjs` (local only; remote terminals are refused).
+2. Tail-reads up to 8 MB (OpenCode through `sqlite3 -readonly`) and calls `normalizeTurns()` in `model.js`, which keeps user and assistant text, drops tool output and harness boilerplate, and records files the tools touched.
+3. Redacts secrets with `redact()` (Pi's key/value regex plus common token shapes) and reads `git status --porcelain`.
+4. Writes the full artifact to `~/.cache/pilot/handoffs/<time>-<from>-to-<to>.md` (mode 600).
+5. Builds a prompt of at most 12 KB (`HANDOFF_PROMPT_CAP`): goal, git state, working files, the artifact path and the newest turns that fit.
+6. Returns `handoffArgv()`, which pre-sets folder trust: `pi --approve`, Codex `-c projects."<dir>".trust_level="trusted"`, `agy --settings {"trustedWorkspaces":[dir]} -i`, Cursor `agent --trust`, OpenCode `--prompt`. For Claude it writes `hasTrustDialogAccepted` into `~/.claude.json` (temp file and rename) before launch.
+
+`main.js` then runs `terminal.open` (split right) or `tab.new` with that argv, as Resume does.
+
 ## Failure paths and limits
 
 - Requires Node 22.5+ with `node:sqlite`; older Node binaries fail cleanly when invoking `session-index.mjs` without crashing the Skills or Plannotator paths.
 - If `mod:pilot` bindings are missing from `~/.config/herdr-app/keys.json`, `Esc` closes the entire overlay instead of stepping back and `Tab` will not cycle categories or scopes.
+- Handoff is disabled for shells and remote terminals. A transcript with no user and assistant text fails with an inline error in the Handoff view.
 - `Ctrl+O` opens a skill file in Herdr Files (`t3-files.open`) when Herdr Inbox is active and is a no-op if `t3-files` is not installed.
 
 ## Verification loop

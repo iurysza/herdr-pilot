@@ -30,6 +30,69 @@ async function main() {
     assert.equal(model.detectAgent({ foreground: { argv: ["-zsh"] } }), "shell");
   });
 
+  test("handoff row sits under Session with o / shift-o and is off for shell and remote", () => {
+    const rowsOf = (sections) => model.flattenSections(sections).flatMap((r) => (r.kind === "group" ? r.items : [r]));
+    const find = (sections) => rowsOf(sections).find((r) => r.kind === "handoff");
+    const row = find(model.buildHomeSections("pi"));
+    assert.ok(row, "handoff row exists");
+    assert.equal(row.key, "o");
+    assert.equal(row.placement, "split");
+    assert.equal(row.shiftPlacement, "tab");
+    assert.ok(find(model.buildHomeSections("shell")).disabled);
+    assert.ok(find(model.buildHomeSections("pi", { machine: "work" })).disabled);
+    assert.deepEqual(model.menuChordHit([row], "O", { shift: true }), { row, placement: "tab" });
+    assert.deepEqual(model.menuChordHit([row], "o"), { row, placement: "split" });
+  });
+
+  test("handoff normalizes turns per harness and keeps edited files", () => {
+    const pi = [
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "fix bug" }] } }),
+      JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }, { type: "toolCall", name: "edit", arguments: { path: "/r/a.js" } }] } }),
+      JSON.stringify({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: "huge output" }] } }),
+    ].join("\n");
+    const t = model.normalizeTurns("pi", pi);
+    assert.deepEqual(t.map((x) => x.role), ["user", "assistant"]);
+    assert.ok(!JSON.stringify(t).includes("huge output"), "tool output dropped");
+    assert.deepEqual(model.workingFiles(t), ["/r/a.js"]);
+    const codex = [
+      JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions\nnoise" }] } }),
+      JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "real ask" }] } }),
+      JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] } }),
+    ].join("\n");
+    assert.deepEqual(model.normalizeTurns("codex", codex).map((x) => x.text), ["real ask", "ok"]);
+  });
+
+  test("handoff redacts secrets and parses git porcelain", () => {
+    const out = model.redact("api_key=sk-abcdefghijklmnopqrstuvwx and Bearer abc.def.ghi ghp_" + "a".repeat(36));
+    assert.ok(!out.includes("sk-abcdefghijklmnop"));
+    assert.ok(!out.includes("ghp_aaaa"));
+    assert.ok(out.includes("[REDACTED]"));
+    const g = model.parseGitPorcelain("M  a.js\n M b.js\n?? c.js\n", "main\n");
+    assert.deepEqual(g, { branch: "main", staged: ["a.js"], modified: ["b.js"], untracked: ["c.js"] });
+  });
+
+  test("handoff prompt stays under the cap and keeps newest turns", () => {
+    const turns = Array.from({ length: 200 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `turn ${i} ` + "x".repeat(400), files: [] }));
+    const p = model.buildHandoffPrompt({ goal: "", source: "pi", turns, git: null, workingFiles: [], artifactPath: "/tmp/h.md" });
+    assert.ok(Buffer.byteLength(p) <= model.HANDOFF_PROMPT_CAP, `prompt ${Buffer.byteLength(p)} bytes`);
+    assert.ok(p.includes("turn 199"));
+    assert.ok(!p.includes("turn 0 "));
+    assert.ok(p.includes("earlier turns omitted"));
+    assert.ok(p.includes("/tmp/h.md"));
+    assert.ok(p.includes(model.DEFAULT_HANDOFF_GOAL));
+  });
+
+  test("handoff argv pre-sets folder trust for each harness", () => {
+    const d = "/a b/c";
+    assert.deepEqual(model.handoffArgv("pi", d, "P"), ["pi", "--approve", "--", "P"]);
+    assert.deepEqual(model.handoffArgv("claude", d, "P"), ["claude", "--", "P"]);
+    assert.deepEqual(model.handoffArgv("codex", d, "P"), ["codex", "-c", 'projects."/a b/c".trust_level="trusted"', "--", "P"]);
+    assert.deepEqual(model.handoffArgv("agy", d, "P"), ["agy", "--settings", '{"trustedWorkspaces":["/a b/c"]}', "-i", "P"]);
+    assert.deepEqual(model.handoffArgv("cursor", d, "P"), ["agent", "--trust", "--", "P"]);
+    assert.deepEqual(model.handoffArgv("opencode", d, "P"), ["opencode", "--prompt", "P"]);
+    assert.equal(model.HANDOFF_TARGETS.length, 6);
+  });
+
   test("harness adapters format skill syntax per harness", () => {
     assert.equal(model.adapterFor("pi").skillText("pr-review"), "/skill:pr-review ");
     assert.equal(model.adapterFor("codex").skillText("pr-review"), "$pr-review ");

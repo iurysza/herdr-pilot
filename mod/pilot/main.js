@@ -35,6 +35,9 @@ import {
   filterSkills,
   flattenSections,
   formatRelativeAge,
+  HANDOFF_TARGETS,
+  menuChordHit,
+  normalizeHandoffGoal,
   layoutStrip,
   parseSkillFrontmatter,
   parseTerminalAddress,
@@ -166,7 +169,7 @@ export default class Pilot extends View {
     this.menuFocus = cx.focus_handle();
     this.detailFocus = cx.focus_handle();
     this.detailScroll = ScrollHandle.new();
-    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions"
+    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions" | "handoff"
     this.groupStack = []; // [{ label, items }]
     this.menuIndex = 0;
     this.query = "";
@@ -198,6 +201,10 @@ export default class Pilot extends View {
     this.sessionSearchTimer = null;
     this.sessionIndex = 0;
     this.sessionScrollTop = 0;
+    this.handoffPlacement = "split"; // "split" | "tab"
+    this.handoffTarget = "pi";
+    this.handoffBusy = false;
+    this.handoffError = null;
     this.acting = false;
     this.lastBackAt = 0;
     this.lastTabAt = 0;
@@ -256,6 +263,11 @@ export default class Pilot extends View {
     });
     this.sessionInput.on("submit", (_e, cx) => {
       this.resumeCurrentSession("tab", cx);
+    });
+
+    this.handoffInput = InputState.new({ placeholder: "Goal for the next session (optional)…" });
+    this.handoffInput.on("submit", (_e, cx) => {
+      this.launchHandoff(this.handoffPlacement, cx);
     });
 
     cx.bind_keys(PILOT_SEARCH_KEYS);
@@ -445,6 +457,7 @@ export default class Pilot extends View {
     return flattenSections(
       buildHomeSections(this.target.agent, {
         skillCount: this.skills.length,
+        machine: this.target.machine,
       }),
     );
   }
@@ -706,7 +719,7 @@ export default class Pilot extends View {
       cx.notify();
       return;
     }
-    if (this.mode === "picker" || this.mode === "sessions") {
+    if (this.mode === "picker" || this.mode === "sessions" || this.mode === "handoff") {
       this.leavePicker(cx);
       return;
     }
@@ -732,6 +745,88 @@ export default class Pilot extends View {
     if (this.mode === "sessions") {
       this.toggleSessionScope(cx, delta);
       this.sessionInput.focus();
+      return;
+    }
+    if (this.mode === "handoff") {
+      this.cycleHandoffTarget(delta, cx);
+      this.handoffInput.focus();
+    }
+  }
+
+  enterHandoff(placement, cx) {
+    if (this.handoffBusy) return;
+    this.mode = "handoff";
+    this.handoffPlacement = placement === "tab" ? "tab" : "split";
+    this.handoffTarget = HANDOFF_TARGETS.includes(this.target.agent) ? this.target.agent : HANDOFF_TARGETS[0];
+    this.handoffError = null;
+    this.handoffInput.set_value("");
+    this.handoffInput.focus();
+    cx.notify();
+  }
+
+  cycleHandoffTarget(delta, cx) {
+    const idx = Math.max(0, HANDOFF_TARGETS.indexOf(this.handoffTarget));
+    this.handoffTarget = HANDOFF_TARGETS[(idx + delta + HANDOFF_TARGETS.length) % HANDOFF_TARGETS.length];
+    cx.notify();
+  }
+
+  // Build the handoff with handoff.mjs (transcript, redaction, git state, artifact), then open the target harness.
+  launchHandoff(placement, cx) {
+    if (this.handoffBusy || this.acting) return;
+    if (!this.target.terminal) {
+      this.handoffError = "Focus an agent terminal first.";
+      cx.notify();
+      return;
+    }
+    this.handoffBusy = true;
+    this.handoffError = null;
+    cx.notify();
+    const goal = normalizeHandoffGoal(this.handoffInput.value());
+    const target = this.handoffTarget;
+    const args = [`${this.scriptsDir()}/handoff.mjs`, "prepare", "--terminal", this.target.terminal, "--target", target, "--goal", goal];
+    if (this.target.cwd) args.push("--cwd", this.target.cwd);
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("node", args, { timeout: 20000 });
+        const data = r.stdout.trim() ? JSON.parse(r.stdout) : null;
+        if (r.code !== 0 || !data?.ok || !Array.isArray(data.argv)) {
+          this.handoffBusy = false;
+          this.handoffError = data?.error || r.stderr.trim() || "Handoff failed";
+          cx.notify();
+          return;
+        }
+        this.acting = true;
+        const folder = data.cwd || this.target.cwd || undefined;
+        const name = `Handoff ${AGENTS[target]?.label ?? target}`.slice(0, 36);
+        this.close();
+        if (placement === "tab") {
+          run("tab.new", { argv: data.argv, ...(folder ? { folder } : {}), name });
+        } else {
+          run("terminal.open", { argv: data.argv, ...(folder ? { folder } : {}), place: "right" });
+        }
+        notify({ title: "Handoff started", body: `${AGENTS[data.source]?.label ?? data.source} → ${AGENTS[target]?.label ?? target} · ${data.turns} turns`, level: "success" });
+      } catch (err) {
+        this.handoffBusy = false;
+        this.handoffError = String(err);
+        cx.notify();
+      }
+    });
+  }
+
+  handleHandoffKey(e, cx) {
+    if (e.key === "escape") {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (e.key === "tab") {
+      cx.stop_propagation();
+      this.stepTab(e.modifiers.shift ? -1 : 1, cx);
+      return;
+    }
+    if (e.key === "enter" && e.modifiers.shift) {
+      cx.stop_propagation();
+      this.launchHandoff(this.handoffPlacement === "split" ? "tab" : "split", cx);
     }
   }
 
@@ -866,6 +961,10 @@ export default class Pilot extends View {
     }
     if (item.kind === "sessions") {
       this.enterSessions(cx, item.initialScope || "folder");
+      return;
+    }
+    if (item.kind === "handoff") {
+      this.enterHandoff(item.placement || "split", cx);
       return;
     }
     if (item.kind === "group") {
@@ -1066,6 +1165,17 @@ export default class Pilot extends View {
   handleMenuKey(e, cx) {
     const rows = this.currentMenuRows();
     const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
+    // Shift+letter picks a row's alternate placement (e.g. `⇧O` = Handoff in a new tab).
+    const shiftOnly = e.modifiers.shift && !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt;
+    if (shiftOnly && (e.key_char || e.key)) {
+      const hit = menuChordHit(rows, e.key_char || e.key, { shift: true });
+      if (hit) {
+        cx.stop_propagation();
+        if (hit.row.kind === "handoff") this.enterHandoff(hit.placement, cx);
+        else this.activateMenuItem(hit.row, cx);
+        return;
+      }
+    }
     // Direct single-letter chord takes precedence when claimed by a row (e.g. `k` for Skills on Home).
     if (plain && e.key_char && /^[a-zA-Z]$/.test(e.key_char)) {
       const ch = e.key_char.toLowerCase();
@@ -1262,6 +1372,8 @@ export default class Pilot extends View {
       if (this.detailSkill?.name) parts.push(this.detailSkill.name);
     } else if (this.mode === "sessions") {
       parts.push("Resume");
+    } else if (this.mode === "handoff") {
+      parts.push("Session", "Handoff");
     } else {
       for (const g of this.groupStack) parts.push(g.label);
     }
@@ -3004,6 +3116,89 @@ export default class Pilot extends View {
       );
   }
 
+  renderHandoffBody(t) {
+    const source = AGENTS[this.target.agent]?.label ?? this.target.agent;
+    const where = this.handoffPlacement === "tab" ? "new tab" : "split right";
+    const status = this.handoffBusy
+      ? "Reading transcript and building handoff…"
+      : this.handoffError
+        ? this.handoffError
+        : `From ${source} in ${baseName(this.target.cwd) || "this folder"} · opens in a ${where}. The full transcript is saved as a file the new session can read.`;
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .key_context("PilotSearch")
+      .on_action("pilot_tab_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(1, cx);
+      })
+      .on_action("pilot_tab_prev", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(-1, cx);
+      })
+      .on_action("pilot_back", (_e, cx) => {
+        cx.stop_propagation();
+        this.goBack(cx);
+      })
+      .on_key_down((e, cx) => this.handleHandoffKey(e, cx))
+      .child(
+        h_flex()
+          .h(40)
+          .px(14)
+          .gap(8)
+          .flex_none()
+          .items_center()
+          .border_b(1)
+          .border_color(alpha(t.foreground, "10"))
+          .child(Input.new(this.handoffInput).flex_1().h_full().text_size(13).text_color(t.foreground)),
+      )
+      .child(
+        h_flex()
+          .h(34)
+          .px(14)
+          .gap(6)
+          .flex_none()
+          .items_center()
+          .border_b(1)
+          .border_color(alpha(t.foreground, "0d"))
+          .children(
+            HANDOFF_TARGETS.map((id) => {
+              const active = id === this.handoffTarget;
+              return h_flex()
+                .id(`handoff-target-${id}`)
+                .h(22)
+                .px(8)
+                .gap(4)
+                .flex_none()
+                .items_center()
+                .rounded(999)
+                .cursor_pointer()
+                .text_size(11)
+                .font_medium()
+                .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+                .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                .on_click((_e, cx) => {
+                  this.handoffTarget = id;
+                  this.handoffInput.focus();
+                  cx.notify();
+                })
+                .child(AGENTS[id]?.label ?? id);
+            }),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .p(16)
+          .gap(8)
+          .text_size(12)
+          .text_color(this.handoffError ? t.blocked : t.muted)
+          .child(status),
+      );
+  }
+
   renderFooter(t) {
     const hints =
       this.mode === "picker"
@@ -3024,6 +3219,13 @@ export default class Pilot extends View {
               ["⌃ e", "edit"],
               ["o", "open"],
               ["j/k", "scroll"],
+              ["esc", "back"],
+            ]
+        : this.mode === "handoff"
+          ? [
+              ["↵", this.handoffPlacement === "tab" ? "tab" : "split"],
+              ["⇧ ↵", this.handoffPlacement === "tab" ? "split" : "tab"],
+              ["tab", "harness"],
               ["esc", "back"],
             ]
         : this.mode === "sessions"
@@ -3097,7 +3299,9 @@ export default class Pilot extends View {
             ? this.renderSkillDetailView(t)
             : this.mode === "sessions"
               ? this.renderSessionsBody(t)
-              : this.renderPickerBody(t),
+              : this.mode === "handoff"
+                ? this.renderHandoffBody(t)
+                : this.renderPickerBody(t),
       )
       .child(this.renderFooter(t));
   }
