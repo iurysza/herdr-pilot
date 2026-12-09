@@ -464,10 +464,10 @@ async function main() {
   });
 
   test("parseTerminalAddress and sortSkills order by uses, recency, name, and category", () => {
-    assert.deepEqual(model.parseTerminalAddress("work-herdr/t101"), {
-      machine: "work-herdr",
+    assert.deepEqual(model.parseTerminalAddress("jetson-nano/t101"), {
+      machine: "jetson-nano",
       localId: "t101",
-      address: "work-herdr/t101",
+      address: "jetson-nano/t101",
     });
     assert.deepEqual(model.parseTerminalAddress("t101"), {
       machine: null,
