@@ -1214,6 +1214,70 @@ async function main() {
     }
   });
 
+  test("Chats bodies keep a fixed non-collapsing height inside the popup budget", () => {
+    const src = readFileSync(join(__dirname, "main.js"), "utf8");
+    const modJson = JSON.parse(readFileSync(join(__dirname, "mod.json"), "utf8"));
+    const bodyH = Number(src.match(/const SESSION_BODY_H = (\d+);/)?.[1]);
+    assert.ok(bodyH > 0, "SESSION_BODY_H is defined");
+
+    const methodSrc = (name) => {
+      const start = src.indexOf(`\n  ${name}(t) {`);
+      assert.ok(start >= 0, `${name} exists`);
+      const next = src.indexOf("\n  render", start + 10);
+      return src.slice(start, next < 0 ? undefined : next);
+    };
+    // Results list (search + empty state + loading/error), Tab filter palette, ^p preview.
+    for (const name of ["renderSessionResultsList", "renderSessionFilterPalette", "renderSessionPreview"]) {
+      const body = methodSrc(name);
+      const chains = body.split(/(?:v_flex|h_flex|div)\(\)/).filter((c) => /^\s*(?:\.\w+\([^)]*\)\s*){0,4}\.h\(SESSION_BODY_H\)/.test(c));
+      assert.ok(chains.length >= 1, `${name} sizes its body with SESSION_BODY_H`);
+      for (const c of chains) {
+        const head = c.slice(0, c.indexOf(".h(SESSION_BODY_H)"));
+        // flex_1 sets flex-basis 0 and overrides h() on a v_flex main axis: the body collapsed to 0 px.
+        assert.ok(!/\.flex_1\(\)/.test(head), `${name}: SESSION_BODY_H body must not be flex_1`);
+        assert.ok(/\.flex_none\(\)/.test(head), `${name}: SESSION_BODY_H body must be flex_none`);
+      }
+    }
+    // header 42 + search 40 + chips 34 + body + footer 38 + 2 px border must fit the overlay.
+    const chrome = 42 + 40 + 34 + 38 + 2;
+    assert.ok(chrome + bodyH <= modJson.overlay.height, `chats needs ${chrome + bodyH}px, overlay is ${modJson.overlay.height}px`);
+  });
+
+  test("Chats search turns daemon-shape results into visible grouped rows", () => {
+    const root = mkdtempSync(join(tmpdir(), "pilot-chats-rows-"));
+    try {
+      const fakeHome = join(root, "home");
+      const piDir = join(fakeHome, ".pi", "agent", "sessions", "--Users-me-pods--");
+      mkdirSync(piDir, { recursive: true });
+      for (let n = 0; n < 4; n++) {
+        writeFileSync(join(piDir, `2026-11-2${n}T10-00-00-000Z_pod-${n}.jsonl`), [
+          JSON.stringify({ type: "session", id: `pod-${n}`, cwd: "/Users/me/pods" }),
+          JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: `Cut podcast episode ${n} intro` }] } }),
+          JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: `Podcast episode ${n} trimmed.` }] } }),
+        ].join("\n"));
+      }
+      const db = index.openIndexDb(join(root, "s.sqlite"));
+      try {
+        index.syncIndex(db, { home: fakeHome });
+        const params = model.searchParamsFromUi({ query: "Podcast", limit: 12, messageLimit: 20 });
+        const res = index.querySearchSessions(db, params.query, params);
+        // Same normalization main.js applies to the daemon reply.
+        const results = { sessions: res.sessions, messages: Array.isArray(res.messages) ? res.messages : [] };
+        assert.ok(res.totalSessionsMatched >= 4);
+        const rows = model.sessionResultRows(results, { sessionLimit: 3, messageLimit: 20 });
+        const kinds = rows.map((r) => r.kind);
+        assert.deepEqual(kinds.slice(0, 4), ["header", "session", "session", "session"]);
+        assert.ok(kinds.includes("message"), "message hits render as rows");
+        assert.ok(model.firstSelectable(rows) > 0, "a selectable row exists");
+        assert.ok(rows.filter((r) => r.kind === "message").every((r) => /«podcast»/i.test(r.item.snippet || "")), "message rows carry highlights");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

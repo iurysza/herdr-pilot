@@ -3783,7 +3783,8 @@ export default class Pilot extends View {
 
     if ((this.loadingSessions || this.searchingSessions) && !rows.length) {
       return v_flex()
-        .flex_1()
+        .w_full()
+        .flex_none()
         .h(SESSION_BODY_H)
         .p(20)
         .items_center()
@@ -3795,7 +3796,8 @@ export default class Pilot extends View {
 
     if (this.sessionError && !rows.length) {
       return v_flex()
-        .flex_1()
+        .w_full()
+        .flex_none()
         .h(SESSION_BODY_H)
         .p(20)
         .items_center()
@@ -3807,7 +3809,8 @@ export default class Pilot extends View {
 
     if (!rows.length) {
       return v_flex()
-        .flex_1()
+        .w_full()
+        .flex_none()
         .h(SESSION_BODY_H)
         .p(24)
         .gap(8)
@@ -4083,7 +4086,8 @@ export default class Pilot extends View {
 
     return div()
       .id("session-results-list")
-      .flex_1()
+      .w_full()
+      .flex_none()
       .h(SESSION_BODY_H)
       .relative()
       .overflow_hidden()
@@ -4189,7 +4193,8 @@ export default class Pilot extends View {
     };
 
     return v_flex()
-      .flex_1()
+      .w_full()
+      .flex_none()
       .h(SESSION_BODY_H)
       .min_h(0)
       .child(
@@ -4281,7 +4286,7 @@ export default class Pilot extends View {
   renderSessionPreview(t) {
     const sess = this.sessionPreview?.session || this.sessionPreviewTarget;
     if (!sess) {
-      return v_flex().flex_1().h(SESSION_BODY_H).items_center().justify_center().text_color(t.dim).child("No session selected");
+      return v_flex().w_full().flex_none().h(SESSION_BODY_H).items_center().justify_center().text_color(t.dim).child("No session selected");
     }
     const argv = this.sessionPreview?.session?.resumeArgv ?? resumeArgv(sess) ?? [];
     const cmdPreview = argv
@@ -4294,7 +4299,8 @@ export default class Pilot extends View {
     const totalMessages = this.sessionPreview?.totalMessages ?? sess.messageCount ?? 0;
 
     return v_flex()
-      .flex_1()
+      .w_full()
+      .flex_none()
       .h(SESSION_BODY_H)
       .min_h(0)
       .p(12)
