@@ -1,0 +1,72 @@
+# One CLI invocation per line (shell words). --db/--no-sync/--direct are appended.
+search espresso
+search espresso grinder
+search "espresso" "zzznope"
+search --query "espresso zzznope"
+search --sort newest espresso
+search --group espresso
+search --group --sort newest grinder
+search sao paulo
+search ação
+search 👑
+search leader.back
+search "\"burr carrier\""
+search agent:claude grinder
+search in:claude-code focus
+search project:pilot ranking
+search days:1 espresso
+search branch:main espresso
+search role:user espresso
+search --role assistant espresso
+search inder
+search rrier carr
+search --exclude-session claude:cl-0001 grinder
+search --exclude-session 11111111-aaaa-4aaa-8aaa-111111111111 grinder
+search --max-chars 300 grinder
+search --limit 1 grinder
+search
+search --agent claude
+search --cwd /Users/me/pilot espresso
+search AND OR
+search agent:
+list
+list --limit 2
+list --agent pi
+list --cwd /private/tmp/dotfiles/
+list --exclude-session claude:cl-0001
+list --days 3
+read --session claude:cl-0001
+read cl-0001
+read --session 11111111-aaaa-4aaa-8aaa-111111111111 --around 3 --window 1
+read --session 11111111-aaaa-4aaa-8aaa-111111111111 --around 3 --max-chars 500
+read --session 11111111-aaaa-4aaa-8aaa-111111111111 --tail 2
+read --session 11111111-aaaa-4aaa-8aaa-111111111111 --head 2 --role user
+read --session 11111111-aaaa-4aaa-8aaa-111111111111 --from 2 --limit 2 --max-turn-chars 100
+read --session 11111111-aaaa-4aaa-8aaa-111111111111 --max-chars 300
+read --session nope
+read
+facets
+facets --query grinder
+facets --query zzznope
+facets --agent pi --days 3
+facets --query "project:pilot"
+skill-counts
+stats
+bogus
+# emoji before the hit: UTF-16 span offsets
+search badly
+search wobbles 👑
+# trigram (sessions) and bounded LIKE (messages) fallbacks
+search spresso
+search outing
+search outing --role user
+search --group outing
+search "ncy" "ecenc"
+search Paulo São
+search --max-chars 1 espresso
+search --sort newest
+facets --query spresso
+read --session 22222222-bbbb-4bbb-8bbb-222222222222 --around 0 --window 0
+read --session 22222222-bbbb-4bbb-8bbb-222222222222 --around 99
+read --session 22222222-bbbb-4bbb-8bbb-222222222222 --tail 0
+# Known divergence (not compared): read --limit abc -> Node exit 1 'datatype mismatch', Go exit 2 INVALID_REQUEST.
