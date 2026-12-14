@@ -29,6 +29,11 @@ import {
   buildFastSendExec,
   buildFastSendWarmupExec,
   buildHomeSections,
+  buildSequentialSendExec,
+  cycleThinking,
+  modelDisplayRows,
+  modelSwitchCommands,
+  THINKING_SHORTCUTS,
   categoriesForSkills,
   detectAgent,
   filterSessions,
@@ -160,6 +165,12 @@ function skillUsageCache() {
   return (globalThis.__pilotSkillUsageCache ??= new Map());
 }
 
+const MODEL_CACHE_TTL_MS = 20_000;
+
+function modelCache() {
+  return (globalThis.__pilotModelCache ??= new Map());
+}
+
 function sessionCache() {
   return (globalThis.__pilotSessionCache ??= new Map());
 }
@@ -169,7 +180,12 @@ export default class Pilot extends View {
     this.menuFocus = cx.focus_handle();
     this.detailFocus = cx.focus_handle();
     this.detailScroll = ScrollHandle.new();
-    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions" | "handoff"
+    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions" | "handoff" | "models"
+    this.modelRoster = null;
+    this.modelLoading = false;
+    this.modelError = null;
+    this.modelIndex = 0;
+    this.modelThinking = {}; // index -> level picked in this overlay
     this.groupStack = []; // [{ label, items }]
     this.menuIndex = 0;
     this.query = "";
@@ -719,7 +735,7 @@ export default class Pilot extends View {
       cx.notify();
       return;
     }
-    if (this.mode === "picker" || this.mode === "sessions" || this.mode === "handoff") {
+    if (this.mode === "picker" || this.mode === "sessions" || this.mode === "handoff" || this.mode === "models") {
       this.leavePicker(cx);
       return;
     }
@@ -751,6 +767,230 @@ export default class Pilot extends View {
       this.cycleHandoffTarget(delta, cx);
       this.handoffInput.focus();
     }
+  }
+
+  // ---- Model picker ----
+  enterModels(cx) {
+    this.mode = "models";
+    this.modelThinking = {};
+    this.modelError = null;
+    this.menuFocus.focus();
+    const agent = this.target.agent;
+    const key = `${agent}:${this.target.terminal ?? ""}`;
+    const hit = modelCache().get(key);
+    if (hit && Date.now() - hit.at < MODEL_CACHE_TTL_MS) {
+      this.setModelRoster(hit.roster);
+      cx.notify();
+      return;
+    }
+    this.modelRoster = null;
+    this.modelLoading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const args = [`${this.scriptsDir()}/model-roster.mjs`, "--agent", agent];
+        if (this.target.terminal) args.push("--terminal", this.target.terminal);
+        const r = await exec("node", args, { timeout: 8000 });
+        const data = r.stdout.trim() ? JSON.parse(r.stdout) : null;
+        if (data?.ok && data.roster) {
+          modelCache().set(key, { at: Date.now(), roster: data.roster });
+          if (this.mode === "models") this.setModelRoster(data.roster);
+        } else {
+          this.modelError = data?.error || (r.stderr || "Could not load models").trim();
+        }
+      } catch (err) {
+        this.modelError = String(err);
+      } finally {
+        this.modelLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  setModelRoster(roster) {
+    this.modelRoster = roster;
+    const cur = roster.entries.findIndex((e) => e.current);
+    this.modelIndex = cur >= 0 ? cur : 0;
+  }
+
+  modelEntryThinking(index) {
+    const entry = this.modelRoster?.entries[index];
+    if (!entry) return null;
+    return this.modelThinking[index] ?? entry.thinking ?? null;
+  }
+
+  moveModel(delta, cx) {
+    const n = this.modelRoster?.entries.length ?? 0;
+    if (!n) return;
+    this.modelIndex = (this.modelIndex + delta + n) % n;
+    cx.notify();
+  }
+
+  setModelThinking(level, cx) {
+    const levels = this.modelRoster?.levels ?? [];
+    if (!levels.includes(level)) return false;
+    this.modelThinking = { ...this.modelThinking, [this.modelIndex]: level };
+    cx.notify();
+    return true;
+  }
+
+  switchModel(index) {
+    const roster = this.modelRoster;
+    const entry = roster?.entries[index];
+    if (!entry) return;
+    const thinking = this.modelEntryThinking(index);
+    const commands = modelSwitchCommands(roster.agent, entry, thinking, { codexInline: roster.codexInline !== false });
+    if (!commands.length) return;
+    modelCache().delete(`${roster.agent}:${this.target.terminal ?? ""}`);
+    const summary = entry.native ? commands[0] : `${entry.label}${thinking ? ` · ${thinking}` : ""}`;
+    if (commands.length === 1) {
+      this.deliverText(commands[0], { submit: true });
+    } else {
+      if (!this.target.terminal) {
+        notify({ title: "No focused terminal", body: "Focus an agent terminal first.", level: "warning" });
+        this.close();
+        return;
+      }
+      const t = this.target.terminal;
+      const dims = resolveTerminalDimensions(terminals(), t);
+      const { command, args } = buildSequentialSendExec(`${this.scriptsDir()}/terminal-send.c`, t, commands, dims);
+      exec(command, args); // detached: closing the overlay never cancels delivery
+      this.close();
+      if (this.target.pane) run("pane.focus", { pane: this.target.pane });
+      else run("pane.focus", { terminal: t });
+    }
+    notify({ title: "Model", body: summary, level: "success" });
+  }
+
+  handleModelKey(e, cx) {
+    const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
+    const ch = (e.key_char || "").toLowerCase();
+    if (e.key === "escape" || e.key === "backspace" || (e.modifiers.control && e.key === "h")) {
+      cx.stop_propagation();
+      this.goBack(cx);
+      return;
+    }
+    if (plain && /^[1-9]$/.test(ch)) {
+      cx.stop_propagation();
+      const idx = (this.modelRoster?.entries ?? []).findIndex((x) => x.key === ch);
+      if (idx >= 0) this.switchModel(idx);
+      return;
+    }
+    if (plain && THINKING_SHORTCUTS[ch]) {
+      cx.stop_propagation();
+      this.setModelThinking(THINKING_SHORTCUTS[ch], cx);
+      return;
+    }
+    if (e.key === "down" || (plain && e.key === "j") || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+      cx.stop_propagation();
+      this.moveModel(1, cx);
+      return;
+    }
+    if (e.key === "up" || (plain && e.key === "k") || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+      cx.stop_propagation();
+      this.moveModel(-1, cx);
+      return;
+    }
+    if (e.key === "left" || e.key === "right" || e.key === "tab") {
+      cx.stop_propagation();
+      const levels = this.modelRoster?.levels ?? [];
+      const delta = e.key === "left" || (e.key === "tab" && e.modifiers.shift) ? -1 : 1;
+      const next = cycleThinking(levels, this.modelEntryThinking(this.modelIndex), delta);
+      if (next) this.setModelThinking(next, cx);
+      return;
+    }
+    if (e.key === "enter") {
+      cx.stop_propagation();
+      this.switchModel(this.modelIndex);
+    }
+  }
+
+  renderModelsBody(t) {
+    const roster = this.modelRoster;
+    const status = (text, tone = t.dim) =>
+      v_flex().flex_1().min_h(0).items_center().justify_center().text_size(12).text_color(tone).child(text);
+    if (!roster) {
+      if (this.modelError) return status(this.modelError, t.blocked ?? t.dim);
+      return status(this.modelLoading ? "Loading models…" : "No models");
+    }
+    if (!roster.entries.length) return status(roster.note || "No models for this harness");
+    const levels = roster.levels ?? [];
+    const rows = modelDisplayRows(roster.entries);
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .px(10)
+      .py(8)
+      .gap(2)
+      .overflow_y_scroll()
+      .children(
+        rows.map((row, ridx) => {
+          if (row.isSection) {
+            return div()
+              .px(8)
+              .pt(ridx === 0 ? 2 : 7)
+              .pb(2)
+              .text_size(10)
+              .font_semibold()
+              .text_color(t.dim)
+              .child(row.title.toUpperCase());
+          }
+          const { entry, index } = row;
+          const active = index === this.modelIndex;
+          const thinking = this.modelEntryThinking(index);
+          const id = entry.native ? "" : entry.provider ? `${entry.provider}/${entry.model}` : entry.model;
+          return h_flex()
+            .id(`model-row-${index}`)
+            .h(31)
+            .px(8)
+            .gap(10)
+            .rounded(6)
+            .items_center()
+            .flex_none()
+            .cursor_pointer()
+            .when(active, (el) => el.bg(t.selected))
+            .on_hover((over, cx) => {
+              if (over && this.modelIndex !== index) {
+                this.modelIndex = index;
+                cx.notify();
+              }
+            })
+            .on_click((_e, _cx) => this.switchModel(index))
+            .child(keycap(t, entry.key || "·", active))
+            .child(
+              div()
+                .w(156)
+                .flex_none()
+                .truncate()
+                .font_medium()
+                .text_color(active ? t.foreground : alpha(t.foreground, "e6"))
+                .child(entry.label),
+            )
+            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(id))
+            .when(Boolean(thinking) && levels.length > 0, (el) =>
+              el.child(
+                div()
+                  .px(6)
+                  .py(1)
+                  .rounded(4)
+                  .flex_none()
+                  .text_size(10.5)
+                  .font_medium()
+                  .bg(active ? alpha(t.accent, "22") : alpha(t.foreground, "0a"))
+                  .text_color(active ? t.accent : t.muted)
+                  .child(active && levels.length > 1 ? `‹ ${thinking} ›` : thinking),
+              ),
+            )
+            .child(
+              div()
+                .w(8)
+                .flex_none()
+                .text_size(10)
+                .text_color(t.accent)
+                .child(entry.current ? "●" : ""),
+            );
+        }),
+      );
   }
 
   enterHandoff(placement, cx) {
@@ -965,6 +1205,10 @@ export default class Pilot extends View {
     }
     if (item.kind === "handoff") {
       this.enterHandoff(item.placement || "split", cx);
+      return;
+    }
+    if (item.kind === "models") {
+      this.enterModels(cx);
       return;
     }
     if (item.kind === "group") {
@@ -1374,6 +1618,9 @@ export default class Pilot extends View {
       parts.push("Resume");
     } else if (this.mode === "handoff") {
       parts.push("Session", "Handoff");
+    } else if (this.mode === "models") {
+      parts.push("Model");
+      if (this.modelRoster?.note) parts.push(this.modelRoster.note);
     } else {
       for (const g of this.groupStack) parts.push(g.label);
     }
@@ -3228,6 +3475,13 @@ export default class Pilot extends View {
               ["tab", "harness"],
               ["esc", "back"],
             ]
+        : this.mode === "models"
+          ? [
+              ["↵", "switch"],
+              ["1-9", "jump"],
+              ...((this.modelRoster?.levels ?? []).length ? [["← →", "thinking"], ["o i l m h x a", "set"]] : []),
+              ["esc", "back"],
+            ]
         : this.mode === "sessions"
           ? [
               ["↵", "open tab"],
@@ -3278,6 +3532,7 @@ export default class Pilot extends View {
   render() {
     const t = theme();
     const isMenu = this.mode === "menu";
+    const isModels = this.mode === "models";
 
     return v_flex()
       .id("pilot-root")
@@ -3290,11 +3545,15 @@ export default class Pilot extends View {
       .shadow_2xl()
       .text_size(13)
       .line_height("18px")
-      .when(isMenu, (el) => el.track_focus(this.menuFocus).on_key_down((e, cx) => this.handleMenuKey(e, cx)))
+      .when(isMenu || isModels, (el) =>
+        el.track_focus(this.menuFocus).on_key_down((e, cx) => (isModels ? this.handleModelKey(e, cx) : this.handleMenuKey(e, cx))),
+      )
       .child(this.renderHeader(t))
       .child(
         isMenu
           ? this.renderMenuBody(t)
+          : isModels
+            ? this.renderModelsBody(t)
           : this.mode === "skill-detail"
             ? this.renderSkillDetailView(t)
             : this.mode === "sessions"

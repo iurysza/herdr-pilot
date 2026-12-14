@@ -548,6 +548,100 @@ async function main() {
     assert.equal(warmSpec.args[3], "/tmp/terminal-send.c");
   });
 
+  test("model selection: Pi scoped models, catalog tiers and enabledModels fallback", () => {
+    assert.deepEqual(model.parseModelRef("claude-code/claude-sonnet-5-5:medium"), { provider: "claude-code", model: "claude-sonnet-5-5", thinking: "medium" });
+    assert.deepEqual(model.parseModelRef("cursor/grok-4.7@256k:high"), { provider: "cursor", model: "grok-4.7@256k", thinking: "high" });
+    assert.deepEqual(model.parseModelRef("openrouter/deepseek/deepseek-v4.1-flash-1017"), { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017", thinking: null });
+    assert.equal(model.parseModelRef("no-provider"), null);
+    assert.equal(model.parseModelRef(""), null);
+
+    const settings = { enabledModels: ["claude-code/claude-sonnet-5-5:medium", "bogus", "agy/gemini-4-neon"] };
+    const fromSettings = model.piScopedModels(settings, null);
+    assert.equal(fromSettings.length, 2);
+    assert.equal(fromSettings[1].label, "agy/gemini-4-neon");
+    assert.equal(fromSettings[1].thinking, null);
+    assert.deepEqual(model.piScopedModels(null, null), []);
+
+    const catalog = { entries: [
+      { nickname: "Budget Haiku", provider: "claude-code", model: "claude-haiku-5-5", thinking: "low", tier: "budget" },
+      { nickname: "Workhorse Opus", provider: "claude-code", model: "claude-opus-5-5", thinking: "medium", tier: "workhorse" },
+      { nickname: "Frontier Fable", provider: "claude-code", model: "claude-fable-5-2", thinking: "medium", tier: "frontier" },
+    ] };
+    const roster = model.buildModelRoster("pi", { piSettings: settings, piCatalog: catalog, current: { provider: "claude-code", model: "claude-opus-5-5", thinking: "high" } });
+    assert.deepEqual(roster.entries.map((e) => e.label), ["Workhorse Opus", "Frontier Fable", "Budget Haiku"]);
+    assert.deepEqual(roster.entries.map((e) => e.key), ["1", "2", "3"]);
+    assert.equal(roster.entries[0].current, true);
+    assert.equal(roster.entries[0].thinking, "high", "current model keeps its live thinking level");
+    assert.equal(roster.entries[2].thinking, "low");
+    assert.deepEqual(model.modelDisplayRows(roster.entries).filter((r) => r.isSection).map((r) => r.title), ["Workhorse", "Frontier", "Budget"]);
+  });
+
+  test("model selection: current model from Pi, Codex and Claude transcripts and argv", () => {
+    const pi = [
+      '{"type":"model_change","provider":"agy","modelId":"gemini-4-neon"}',
+      '{"type":"message"}',
+      '{"type":"model_change","provider":"claude-code","modelId":"claude-opus-5-5"}',
+      '{"type":"thinking_level_change","thinkingLevel":"high"}',
+    ].join("\n");
+    assert.deepEqual(model.currentModelFromSession("pi", `partial line"}\n${pi}`), { provider: "claude-code", model: "claude-opus-5-5", thinking: "high" });
+    assert.equal(model.currentModelFromSession("pi", ""), null);
+    const codex = '{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"xhigh"}}';
+    assert.deepEqual(model.currentModelFromSession("codex", codex), { provider: null, model: "gpt-6.1-sol", thinking: "xhigh" });
+    const claude = '{"type":"assistant","message":{"model":"claude-opus-5-5","content":[]}}\n{"type":"assistant","message":{"model":"<synthetic>"}}';
+    assert.deepEqual(model.currentModelFromSession("claude", claude), { provider: null, model: "claude-opus-5-5", thinking: null });
+    assert.deepEqual(model.launchModelFromArgv(["claude", "--model", "claude-fable-5-2", "--effort", "high"]), { provider: null, model: "claude-fable-5-2", thinking: "high" });
+    assert.deepEqual(model.launchModelFromArgv(["pi", "--model", "agy/gemini-4-neon:high"]), { provider: "agy", model: "gemini-4-neon", thinking: "high" });
+    assert.equal(model.launchModelFromArgv(["codex"]), null);
+  });
+
+  test("model selection: per-harness rosters and exact switch commands", () => {
+    const pick = (agent, opts = {}) => model.buildModelRoster(agent, opts);
+    for (const agent of ["claude", "codex", "agy", "cursor", "opencode"]) {
+      const r = pick(agent, { codexVersion: [0, 170, 0] });
+      assert.ok(r.supported && r.entries.length >= 1 && r.entries.length <= 5, `${agent} has a short roster`);
+    }
+    assert.equal(pick("shell").supported, false);
+    assert.equal(pick("unknown").supported, false);
+
+    const pi = { provider: "claude-code", model: "claude-opus-5-5" };
+    assert.deepEqual(model.modelSwitchCommands("pi", pi, "high"), ["/model claude-code/claude-opus-5-5", "/thinking high"]);
+    assert.deepEqual(model.modelSwitchCommands("pi", pi, null), ["/model claude-code/claude-opus-5-5"]);
+    assert.deepEqual(model.modelSwitchCommands("claude", { model: "claude-fable-5-2" }, "xhigh"), ["/model claude-fable-5-2", "/effort xhigh"]);
+    assert.deepEqual(model.modelSwitchCommands("claude", { model: "claude-fable-5-2" }, "minimal"), ["/model claude-fable-5-2"], "unsupported level is dropped");
+    assert.deepEqual(model.modelSwitchCommands("agy", { model: "gemini-4-neon" }, "high"), ["/model gemini-4-neon", "/effort high"]);
+    assert.deepEqual(model.modelSwitchCommands("cursor", { model: "grok-4.7@256k" }, "high"), ["/model grok-4.7@256k"]);
+    assert.deepEqual(model.modelSwitchCommands("opencode", { native: true }, null), ["/models"]);
+    assert.deepEqual(model.modelSwitchCommands("shell", { model: "x" }, null), []);
+
+    // Codex inline `/model <id> --reasoning=<lvl>` only from 0.164.0; older versions open the native picker.
+    assert.equal(model.versionAtLeast([0, 164, 0], model.CODEX_INLINE_MODEL_MIN), true);
+    assert.equal(model.versionAtLeast([0, 159, 0], model.CODEX_INLINE_MODEL_MIN), false);
+    assert.equal(model.versionAtLeast(null, model.CODEX_INLINE_MODEL_MIN), false);
+    assert.deepEqual(model.parseVersion("codex-cli 0.159.0"), [0, 159, 0]);
+    const oldCodex = pick("codex", { codexVersion: [0, 159, 0] });
+    assert.equal(oldCodex.codexInline, false);
+    assert.deepEqual(model.modelSwitchCommands("codex", oldCodex.entries[0], "high", oldCodex), ["/model"]);
+    const newCodex = pick("codex", { codexVersion: [0, 165, 2] });
+    assert.deepEqual(model.modelSwitchCommands("codex", newCodex.entries[0], "high", newCodex), ["/model gpt-6.2-sol --reasoning=high"]);
+
+    assert.equal(model.cycleThinking(["low", "medium", "high"], "high", 1), "low");
+    assert.equal(model.cycleThinking(["low", "medium", "high"], "low", -1), "high");
+    assert.equal(model.cycleThinking([], "low", 1), null);
+
+    const home = model.flattenSections(model.buildHomeSections("pi", {}));
+    const row = home.find((r) => r.kind === "models");
+    assert.ok(row && row.key === "m" && !row.disabled);
+    assert.ok(model.flattenSections(model.buildHomeSections("shell", {})).find((r) => r.kind === "models").disabled);
+  });
+
+  test("buildSequentialSendExec sends commands in order with a gap", () => {
+    const spec = model.buildSequentialSendExec("/tmp/terminal-send.c", "t1", ["/model a/b", "", "/thinking high"], { cols: 100, rows: 30, gapMs: 600 });
+    assert.equal(spec.command, "sh");
+    assert.deepEqual(spec.args.slice(3), ["/tmp/terminal-send.c", "t1", "100", "30", "0.60", "/model a/b", "/thinking high"]);
+    assert.match(spec.args[1], /sleep "\$GAP"/);
+    assert.match(spec.args[1], /--submit --fallback/);
+  });
+
   const hasCc = spawnSync("cc", ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0;
   let compiledSender = null;
   let senderTmpDir = null;

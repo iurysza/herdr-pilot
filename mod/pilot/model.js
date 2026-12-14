@@ -506,6 +506,17 @@ export function buildHomeSections(agentId, { skillCount = 0, machine = null } = 
           kind: "sessions",
           initialScope: "all",
         },
+        {
+          key: "m",
+          label: "Model",
+          description: !hasAgent
+            ? "no agent in this terminal"
+            : agentId === "pi"
+              ? "switch to a scoped model"
+              : `switch ${AGENTS[agentId]?.label ?? agentId} model`,
+          kind: "models",
+          disabled: !hasAgent || !MODEL_HARNESSES[agentId],
+        },
       ],
     },
     {
@@ -1282,4 +1293,280 @@ export function handoffArgv(target, dir, prompt) {
     case "opencode": return ["opencode", "--prompt", p];
     default: return null;
   }
+}
+
+// ---- Model selection (pure) ----
+// Pi shows its scoped models (profile catalog or `enabledModels`); other harnesses show a short,
+// verified roster. Switching sends the harness's own slash commands to the focused terminal.
+
+export const THINKING_SHORTCUTS = { o: "off", i: "minimal", l: "low", m: "medium", h: "high", x: "xhigh", a: "max" };
+const PI_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const TIER_ORDER = ["workhorse", "frontier", "budget"];
+export const TIER_LABELS = { workhorse: "Workhorse", frontier: "Frontier", budget: "Budget" };
+
+// First Codex release whose TUI accepts `/model <id> --reasoning=<level>` inline (openai/codex#54378).
+export const CODEX_INLINE_MODEL_MIN = [0, 164, 0];
+
+// Per-harness switch syntax. `levels` empty = the harness has no effort command.
+export const MODEL_HARNESSES = {
+  pi: { levels: PI_THINKING, defaultThinking: "medium", note: "scoped models" },
+  claude: { levels: ["low", "medium", "high", "xhigh", "max"], defaultThinking: "medium", note: "/model + /effort" },
+  codex: { levels: ["low", "medium", "high", "xhigh", "max"], defaultThinking: "high", note: "/model --reasoning" },
+  agy: { levels: ["low", "medium", "high", "xhigh"], defaultThinking: "high", note: "/model + /effort · saves as default" },
+  cursor: { levels: [], defaultThinking: null, note: "/model" },
+  opencode: { levels: [], defaultThinking: null, note: "native /models picker" },
+};
+
+// Short Pareto rosters. Every id is checked against the installed CLI or the agents2 profile.
+export const HARNESS_ROSTERS = {
+  claude: [
+    { label: "Sonnet 5.5", model: "claude-sonnet-5-5", thinking: "medium", tier: "workhorse" },
+    { label: "Opus 5.5", model: "claude-opus-5-5", thinking: "medium", tier: "workhorse" },
+    { label: "Fable 5.2", model: "claude-fable-5-2", thinking: "medium", tier: "frontier" },
+    { label: "Haiku 5.5", model: "claude-haiku-5-5", thinking: "low", tier: "budget" },
+  ],
+  codex: [
+    { label: "Sol 6.2", model: "gpt-6.2-sol", thinking: "high", tier: "workhorse" },
+    { label: "Astra 6.3", model: "gpt-6.3-astra", thinking: "medium", tier: "frontier" },
+    { label: "Astra 6.2", model: "gpt-6.2-astra", thinking: "medium", tier: "frontier" },
+    { label: "Luna 6", model: "gpt-6-luna", thinking: "medium", tier: "budget" },
+  ],
+  agy: [
+    { label: "Gemini 4 Neon", model: "gemini-4-neon", thinking: "high", tier: "workhorse" },
+    { label: "Gemini 4 Carbon", model: "gemini-4-carbon", thinking: "medium", tier: "frontier" },
+    { label: "Gemini 4 Hydrogen", model: "gemini-4-hydrogen", thinking: "medium", tier: "budget" },
+  ],
+  cursor: [
+    { label: "Auto", model: "auto", tier: "workhorse" },
+    { label: "Composer 2.5", model: "composer-2.5", tier: "workhorse" },
+    { label: "Grok 4.7 (256k)", model: "grok-4.7@256k", tier: "budget" },
+  ],
+  opencode: [
+    { label: "Open OpenCode model picker", model: null, tier: null, native: true },
+  ],
+};
+
+// `claude-code/claude-sonnet-5-5:medium` → { provider, model, thinking }. Only a known level counts as a suffix.
+export function parseModelRef(ref) {
+  const raw = String(ref ?? "").trim();
+  if (!raw) return null;
+  let base = raw;
+  let thinking = null;
+  const colon = raw.lastIndexOf(":");
+  if (colon > 0 && PI_THINKING.includes(raw.slice(colon + 1))) {
+    base = raw.slice(0, colon);
+    thinking = raw.slice(colon + 1);
+  }
+  const slash = base.indexOf("/");
+  if (slash <= 0 || slash === base.length - 1) return null;
+  return { provider: base.slice(0, slash), model: base.slice(slash + 1), thinking };
+}
+
+// Pi scoped models: the agents2 catalog (nicknames + tiers) wins; `enabledModels` is the fallback.
+export function piScopedModels(settings, catalog) {
+  const entries = Array.isArray(catalog?.entries) ? catalog.entries : [];
+  const fromCatalog = entries
+    .filter((e) => e && typeof e.provider === "string" && typeof e.model === "string")
+    .map((e) => ({
+      label: String(e.nickname || `${e.provider}/${e.model}`),
+      provider: e.provider,
+      model: e.model,
+      thinking: PI_THINKING.includes(e.thinking) ? e.thinking : null,
+      tier: TIER_ORDER.includes(e.tier) ? e.tier : null,
+    }));
+  if (fromCatalog.length) return fromCatalog;
+  const enabled = Array.isArray(settings?.enabledModels) ? settings.enabledModels : [];
+  return enabled
+    .map(parseModelRef)
+    .filter(Boolean)
+    .map((r) => ({ label: `${r.provider}/${r.model}`, provider: r.provider, model: r.model, thinking: r.thinking, tier: null }));
+}
+
+// Latest model and thinking level recorded in a Pi session JSONL (any tail slice works).
+export function piCurrentFromSession(jsonl) {
+  let provider = null;
+  let model = null;
+  let thinking = null;
+  for (const line of String(jsonl ?? "").split("\n")) {
+    if (!line.includes('"model_change"') && !line.includes('"thinking_level_change"')) continue;
+    try {
+      const e = JSON.parse(line);
+      if (e.type === "model_change" && e.provider && e.modelId) {
+        provider = e.provider;
+        model = e.modelId;
+      } else if (e.type === "thinking_level_change" && e.thinkingLevel) {
+        thinking = e.thinkingLevel;
+      }
+    } catch { /* partial first line of a tail slice */ }
+  }
+  return model ? { provider, model, thinking } : null;
+}
+
+// Model the harness was launched with (`--model x` / `-m x`, `--effort`/`--reasoning` level).
+export function launchModelFromArgv(argv) {
+  const model = extractFlag(argv, ["--model", "-m"]);
+  if (!model) return null;
+  const thinking = extractFlag(argv, ["--effort", "--thinking", "--reasoning"]);
+  const ref = parseModelRef(model.includes("/") ? model : `_/${model}`);
+  return {
+    provider: model.includes("/") ? ref?.provider ?? null : null,
+    model: ref?.model ?? model,
+    thinking: thinking ?? ref?.thinking ?? null,
+  };
+}
+
+export function parseVersion(text) {
+  const m = String(text ?? "").match(/(\d+)\.(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+export function versionAtLeast(version, min) {
+  if (!Array.isArray(version)) return false;
+  for (let i = 0; i < 3; i++) {
+    if ((version[i] ?? 0) !== min[i]) return (version[i] ?? 0) > min[i];
+  }
+  return true;
+}
+
+// Full picker model for one harness: entries (with keys and default thinking) + current marker.
+export function buildModelRoster(agentId, { piSettings = null, piCatalog = null, current = null, codexVersion = null } = {}) {
+  const harness = MODEL_HARNESSES[agentId];
+  if (!harness) return { agent: agentId, supported: false, entries: [], levels: [], note: "no agent in this terminal" };
+  const base = agentId === "pi"
+    ? piScopedModels(piSettings, piCatalog)
+    : (HARNESS_ROSTERS[agentId] ?? []).map((e) => ({ ...e, provider: null }));
+  const codexInline = agentId !== "codex" || versionAtLeast(codexVersion, CODEX_INLINE_MODEL_MIN);
+  const entries = base.map((e, i) => {
+    const isCurrent = Boolean(current?.model) && e.model === current.model && (!current.provider || !e.provider || e.provider === current.provider);
+    const thinking = harness.levels.length
+      ? (isCurrent && harness.levels.includes(current.thinking) ? current.thinking : null) ??
+        (harness.levels.includes(e.thinking) ? e.thinking : harness.defaultThinking)
+      : null;
+    return { ...e, key: i < 9 ? String(i + 1) : "", current: isCurrent, thinking };
+  });
+  const tiered = entries.some((e) => e.tier);
+  if (tiered) {
+    const rank = (e) => (e.tier ? TIER_ORDER.indexOf(e.tier) : TIER_ORDER.length);
+    entries.sort((a, b) => rank(a) - rank(b)); // stable: keeps catalog order inside a tier
+    entries.forEach((e, i) => { e.key = i < 9 ? String(i + 1) : ""; });
+  }
+  return {
+    agent: agentId,
+    supported: entries.length > 0,
+    entries,
+    levels: harness.levels,
+    note: agentId === "codex" && !codexInline ? "Codex < 0.164 opens its own picker" : harness.note,
+    codexInline,
+    tiered,
+  };
+}
+
+// Group roster entries for display: [{ isSection, title } | { entry, index }].
+export function modelDisplayRows(entries) {
+  const rows = [];
+  let lastTier;
+  entries.forEach((entry, index) => {
+    const tier = entry.tier ?? null;
+    if (entries.some((e) => e.tier) && tier !== lastTier) {
+      rows.push({ isSection: true, title: tier ? TIER_LABELS[tier] : "Other" });
+      lastTier = tier;
+    }
+    rows.push({ isSection: false, entry, index });
+  });
+  return rows;
+}
+
+export function cycleThinking(levels, current, delta) {
+  if (!levels?.length) return null;
+  const idx = levels.indexOf(current);
+  const start = idx < 0 ? 0 : idx;
+  return levels[(start + delta + levels.length) % levels.length];
+}
+
+// Exact slash commands, in order, that switch the focused harness to `entry` at `thinking`.
+export function modelSwitchCommands(agentId, entry, thinking, { codexInline = true } = {}) {
+  if (!entry) return [];
+  const lvl = MODEL_HARNESSES[agentId]?.levels.includes(thinking) ? thinking : null;
+  switch (agentId) {
+    case "pi":
+      return [`/model ${entry.provider}/${entry.model}`, ...(lvl ? [`/thinking ${lvl}`] : [])];
+    case "claude":
+      return [`/model ${entry.model}`, ...(lvl ? [`/effort ${lvl}`] : [])];
+    case "codex":
+      return codexInline ? [`/model ${entry.model}${lvl ? ` --reasoning=${lvl}` : ""}`] : ["/model"];
+    case "agy":
+      return [`/model ${entry.model}`, ...(lvl ? [`/effort ${lvl}`] : [])];
+    case "cursor":
+      return [`/model ${entry.model}`];
+    case "opencode":
+      return ["/models"];
+    default:
+      return [];
+  }
+}
+
+// Current model from a session transcript tail (Pi, Claude Code, Codex). Last record wins.
+export function currentModelFromSession(agentId, jsonl) {
+  if (agentId === "pi") return piCurrentFromSession(jsonl);
+  let found = null;
+  for (const line of String(jsonl ?? "").split("\n")) {
+    if (!line.includes('"model"')) continue;
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (agentId === "codex" && e.type === "turn_context" && e.payload?.model) {
+      found = { provider: null, model: e.payload.model, thinking: e.payload.effort ?? null };
+    } else if (agentId === "claude" && e.type === "assistant" && typeof e.message?.model === "string" && e.message.model.startsWith("claude-")) {
+      found = { provider: null, model: e.message.model.replace(/-\d{8}$/, "").replace(/\[1m\]$/, ""), thinking: null };
+    }
+  }
+  return found;
+}
+
+// Send several slash commands in order, each with Enter, waiting `gapMs` between them so the
+// harness has applied `/model` before `/thinking` arrives. Detached; survives the overlay closing.
+export function buildSequentialSendExec(sourcePath, terminal, commands, { cols = 0, rows = 0, gapMs = 600 } = {}) {
+  const list = (commands ?? []).filter((c) => typeof c === "string" && c);
+  const gap = (Math.max(0, Math.min(5000, Number(gapMs) || 0)) / 1000).toFixed(2);
+  const script = [
+    'trap "" HUP',
+    'SRC="$1"; TERM_ID="$2"; COLS="$3"; ROWS="$4"; GAP="$5"',
+    'shift 5',
+    'CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/pilot"',
+    'BIN="$CACHE/terminal-send"',
+    'if [ -f "$SRC" ] && { [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; }; then',
+    '  mkdir -p "$CACHE" 2>/dev/null || true',
+    '  TMP="$BIN.$$"',
+    '  if cc -O2 -o "$TMP" "$SRC" 2>/dev/null || cc -O2 -o "$TMP" "$SRC" -lutil 2>/dev/null; then',
+    '    mv -f "$TMP" "$BIN" 2>/dev/null || rm -f "$TMP"',
+    '  else',
+    '    rm -f "$TMP" 2>/dev/null || true',
+    '  fi',
+    'fi',
+    '(',
+    '  FIRST=1',
+    '  for CMD in "$@"; do',
+    '    [ "$FIRST" = 1 ] || sleep "$GAP"',
+    '    FIRST=0',
+    '    if [ -x "$BIN" ]; then',
+    '      "$BIN" --terminal "$TERM_ID" --text "$CMD" --cols "$COLS" --rows "$ROWS" --submit --fallback',
+    '    else',
+    '      hc send "$TERM_ID" "$CMD"',
+    '    fi',
+    '  done',
+    ') >/dev/null 2>&1 </dev/null &',
+  ].join("\n");
+  return {
+    command: "sh",
+    args: [
+      "-c",
+      script,
+      "sh",
+      String(sourcePath || ""),
+      String(terminal || ""),
+      String(Number.isInteger(cols) && cols > 0 ? cols : 0),
+      String(Number.isInteger(rows) && rows > 0 ? rows : 0),
+      gap,
+      ...list,
+    ],
+  };
 }
