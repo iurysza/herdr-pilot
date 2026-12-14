@@ -1278,6 +1278,23 @@ async function main() {
     }
   });
 
+  test("UTF-8 stream decoder survives chunk boundaries without Latin-1 mojibake", () => {
+    const text = "Lead «Job» «Hunt» briefs/\u2026 👑 ação »fim";
+    const bytes = new Uint8Array(Buffer.from(JSON.stringify({ snippet: text }) + "\n", "utf8"));
+    for (let size = 1; size <= 7; size++) {
+      const dec = model.createUtf8StreamDecoder();
+      let out = "";
+      for (let i = 0; i < bytes.length; i += size) out += dec.push(bytes.subarray(i, i + size));
+      out += dec.flush();
+      assert.equal(JSON.parse(out).snippet, text, `chunk size ${size}`);
+      assert.ok(!/Â|â¦|\ufffd/.test(out), `no mojibake at chunk size ${size}`);
+    }
+    const dec = model.createUtf8StreamDecoder();
+    assert.equal(dec.push(Array.from(Buffer.from("«x»", "utf8"))), "«x»", "plain byte arrays decode too");
+    assert.equal(dec.push("already a string"), "already a string");
+    assert.equal(model.decodeUtf8Bytes(new Uint8Array([0x41, 0xff, 0x42])), "A\ufffdB", "invalid bytes become U+FFFD");
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

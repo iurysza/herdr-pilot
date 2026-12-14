@@ -34,6 +34,7 @@ import {
   buildFastSendWarmupExec,
   buildHomeSections,
   buildSequentialSendExec,
+  createUtf8StreamDecoder,
   cycleThinking,
   emptyStateRows,
   filterChipLabels,
@@ -86,14 +87,6 @@ function projectBadgeColor(name) {
   return PROJECT_BADGE_COLORS[h % PROJECT_BADGE_COLORS.length];
 }
 
-function decodeUtf8(bytes) {
-  if (typeof bytes === "string") return bytes;
-  try { return new TextDecoder().decode(bytes); } catch {
-    let out = "";
-    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
-    return out;
-  }
-}
 
 // Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+E / Ctrl+S / Ctrl+P / Ctrl+U / Cmd+Shift+Backspace / Cmd+Enter / Esc work while focused.
 const PILOT_SEARCH_KEYS = [
@@ -596,11 +589,12 @@ export default class Pilot extends View {
 
   async daemonReadLoop(sock) {
     let buf = "";
+    const decoder = createUtf8StreamDecoder();
     try {
       for (;;) {
         const chunk = await sock.read(1 << 18).catch(() => null);
         if (!chunk || this.closed || this.daemonSock !== sock) return;
-        buf += decodeUtf8(chunk);
+        buf += decoder.push(chunk);
         let nl;
         while ((nl = buf.indexOf("\n")) >= 0) {
           const line = buf.slice(0, nl).trim();
@@ -1905,7 +1899,7 @@ export default class Pilot extends View {
     if (!row) return 46;
     if (row.kind === "header") return 26;
     if (row.kind === "recent-search") return 32;
-    if (row.kind === "message") return 64;
+    if (row.kind === "message") return 70;
     return 50;
   }
 
@@ -4075,8 +4069,10 @@ export default class Pilot extends View {
               div()
                 .pl(22)
                 .min_w(0)
+                .flex_none()
                 .truncate()
                 .text_size(11)
+                .line_height("16px")
                 .text_color(t.dim)
                 .child(sub),
             ),

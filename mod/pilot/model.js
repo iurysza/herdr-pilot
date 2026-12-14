@@ -1875,3 +1875,68 @@ export function highlightTerms(text, terms, { max = 240, substring = false } = {
   out += flat.slice(last);
   return { ...clampMarkedSnippet(out, max), hit };
 }
+
+// Streaming UTF-8 decoder. Herdr's Luau/JS runtime has no TextDecoder, so a
+// byte-per-char fallback turned «, », … into Latin-1 mojibake (Â«, â¦).
+// Carries incomplete multi-byte sequences across chunk boundaries.
+export function decodeUtf8Bytes(bytes, start = 0, end = bytes.length) {
+  let out = "";
+  let i = start;
+  while (i < end) {
+    const b0 = bytes[i];
+    let cp = 0xfffd;
+    let len = 1;
+    if (b0 < 0x80) {
+      cp = b0;
+    } else if (b0 >= 0xc2 && b0 < 0xe0 && i + 1 < end && (bytes[i + 1] & 0xc0) === 0x80) {
+      cp = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f);
+      len = 2;
+    } else if (b0 >= 0xe0 && b0 < 0xf0 && i + 2 < end && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
+      const c = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
+      if (c >= 0x800 && (c < 0xd800 || c > 0xdfff)) { cp = c; len = 3; }
+    } else if (b0 >= 0xf0 && b0 < 0xf5 && i + 3 < end && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
+      const c = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+      if (c >= 0x10000 && c <= 0x10ffff) { cp = c; len = 4; }
+    }
+    out += String.fromCodePoint(cp);
+    i += len;
+  }
+  return out;
+}
+
+// Length of an incomplete UTF-8 sequence at the tail of `bytes` (0 if none).
+function utf8IncompleteTail(bytes) {
+  const n = bytes.length;
+  for (let k = 1; k <= 3 && k <= n; k++) {
+    const b = bytes[n - k];
+    if ((b & 0xc0) === 0x80) continue; // continuation byte, keep looking back
+    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+    return need > k ? k : 0;
+  }
+  return 0;
+}
+
+export function createUtf8StreamDecoder() {
+  let pending = null;
+  return {
+    push(chunk) {
+      if (chunk == null) return "";
+      if (typeof chunk === "string") return chunk;
+      let bytes = chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk;
+      if (pending && pending.length) {
+        const merged = new Uint8Array(pending.length + chunk.length);
+        merged.set(pending, 0);
+        merged.set(bytes, pending.length);
+        bytes = merged;
+      }
+      const tail = utf8IncompleteTail(bytes);
+      pending = tail ? Uint8Array.from(bytes.slice(bytes.length - tail)) : null;
+      return decodeUtf8Bytes(bytes, 0, bytes.length - tail);
+    },
+    flush() {
+      const rest = pending ? decodeUtf8Bytes(pending) : "";
+      pending = null;
+      return rest;
+    },
+  };
+}
