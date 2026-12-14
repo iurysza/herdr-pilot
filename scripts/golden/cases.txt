@@ -70,3 +70,7 @@ read --session 22222222-bbbb-4bbb-8bbb-222222222222 --around 0 --window 0
 read --session 22222222-bbbb-4bbb-8bbb-222222222222 --around 99
 read --session 22222222-bbbb-4bbb-8bbb-222222222222 --tail 0
 # Known divergence (not compared): read --limit abc -> Node exit 1 'datatype mismatch', Go exit 2 INVALID_REQUEST.
+search --group "the grinder that broke on my espresso"
+search on
+search "\"on my\" grinder"
+facets --query "the grinder that broke on my espresso"

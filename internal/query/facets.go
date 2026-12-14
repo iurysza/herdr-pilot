@@ -118,19 +118,21 @@ func Facets(db *sql.DB, o FacetOpts) (FacetResult, error) {
 			add("SELECT DISTINCT m.session_key AS k FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? LIMIT 2000", expr)
 			add("SELECT s.key AS k FROM sessions_fts f JOIN sessions s ON s.rowid = f.rowid WHERE sessions_fts MATCH ? LIMIT 500", expr)
 		}
-		collect(BuildFtsMatch(parsed.Terms, "and"))
+		content := ContentTerms(parsed.Terms)
+		collect(BuildFtsMatch(content, "and"))
 		nonExact := 0
-		for _, t := range parsed.Terms {
+		for _, t := range content {
 			if !t.Exact {
 				nonExact++
 			}
 		}
-		if len(keys) == 0 && nonExact >= 2 {
-			collect(BuildFtsMatch(parsed.Terms, "or"))
+		// Same candidate set as Search: NL queries merge the relaxed pass.
+		if nonExact >= 3 || (len(keys) == 0 && nonExact >= 2) {
+			collect(BuildFtsMatch(relaxedTerms(content), "or"))
 		}
 		if len(keys) == 0 {
 			var q []string
-			for _, t := range parsed.Terms {
+			for _, t := range content {
 				if jsLen(t.Text) >= 3 {
 					q = append(q, `"`+strings.ReplaceAll(t.Text, `"`, " ")+`"`)
 				}

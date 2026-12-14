@@ -1635,9 +1635,98 @@ export function buildFtsMatch(terms, mode = "and") {
   if (!Array.isArray(terms) || !terms.length) return "";
   const parts = terms
     .map((t) => String(t?.text ?? "").replace(/"/g, " ").trim())
-    .map((txt, i) => (txt ? (terms[i].exact ? `"${txt}"` : `"${txt}"*`) : ""))
+    // Prefix wildcard only from 3 chars: "on"* would match one/only.
+    .map((txt, i) => (txt ? (terms[i].exact || txt.length < 3 ? `"${txt}"` : `"${txt}"*`) : ""))
     .filter(Boolean);
   return parts.join(mode === "or" ? " OR " : " AND ");
+}
+
+// ---- Natural-language queries (mirrors internal/query/nl.go) ----
+
+const STOPWORDS = new Set([
+  "a", "an", "the", "that", "this", "these", "those", "which", "who", "whom", "what", "where", "when", "why", "how",
+  "is", "am", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did",
+  "on", "in", "at", "to", "for", "of", "with", "about", "from", "by", "as", "into", "onto", "over", "than",
+  "my", "me", "i", "we", "us", "our", "you", "your", "it", "its", "they", "them", "their", "he", "she", "his", "her",
+  "and", "or", "but", "not", "so", "if", "then", "can", "could", "would", "should", "will", "there", "here",
+]);
+// Generic conversational words: half weight in quorum coverage, and left out
+// of the relaxed OR expression when at least two strong terms exist.
+const SOFT_TERMS = new Set([
+  "agent", "agents", "session", "sessions", "chat", "chats", "conversation", "conversations",
+  "work", "worked", "working", "works", "talk", "talked", "help", "helped", "make", "made",
+  "build", "built", "find", "found", "show", "search", "thing", "things", "stuff", "something",
+  "some", "just", "also", "like", "want", "wanted", "need", "needed", "use", "used", "using", "get", "got",
+]);
+const SOFT_WEIGHT = 0.5;
+const plainToken = (t) => !t.exact && !t.phrase;
+const isSoftTerm = (t) => plainToken(t) && SOFT_TERMS.has(String(t.text).toLowerCase());
+
+// Drops stopwords; returns the input when nothing would remain.
+export function contentTerms(terms) {
+  const out = (terms || []).filter((t) => !(plainToken(t) && STOPWORDS.has(String(t.text).toLowerCase())));
+  return out.length ? out : terms || [];
+}
+
+// Strips one inflection (ing/ed/s) so prefix queries match sibling forms.
+export function stemTerm(t) {
+  if (!plainToken(t)) return t;
+  const w = String(t.text).toLowerCase();
+  const n = [...w].length;
+  let cut = 0;
+  if (n >= 7 && w.endsWith("ing")) cut = 3;
+  else if (n >= 6 && w.endsWith("ed")) cut = 2;
+  else if (n >= 5 && w.endsWith("s") && !w.endsWith("ss")) cut = 1;
+  return cut ? { text: w.slice(0, w.length - cut), phrase: false, exact: false } : t;
+}
+
+export function relaxedTerms(content) {
+  const all = content.map(stemTerm);
+  const strong = content.filter((t) => !isSoftTerm(t)).map(stemTerm);
+  return strong.length >= 2 ? strong : all;
+}
+
+const isLN = (ch) => /[\p{L}\p{N}]/u.test(ch);
+// Needles under 3 chars must be whole words (mirrors the FTS wildcard floor).
+function containsWordPrefix(low, needle) {
+  const whole = [...needle].length < 3;
+  let from = 0;
+  for (;;) {
+    const i = low.indexOf(needle, from);
+    if (i < 0) return false;
+    const c = i > 0 ? low.charCodeAt(i - 1) : 0x20;
+    const prev = c >= 0xdc00 && c <= 0xdfff && i >= 2 ? low.codePointAt(i - 2) : c;
+    if (!isLN(String.fromCodePoint(prev))) {
+      const e = i + needle.length;
+      if (!whole || e >= low.length || !isLN(String.fromCodePoint(low.codePointAt(e)))) return true;
+    }
+    from = i + 1;
+  }
+}
+
+// Scores relaxed matches by distinct weighted term coverage.
+export function buildQuorum(content) {
+  const needles = content.map((t) => String(stemTerm(t).text).toLowerCase());
+  const plain = content.map(plainToken);
+  const weights = content.map((t) => (isSoftTerm(t) ? SOFT_WEIGHT : 1));
+  return {
+    full: 2 ** needles.length - 1,
+    mask(text) {
+      if (!needles.length || !text) return 0;
+      const low = String(text).toLowerCase();
+      let m = 0;
+      needles.forEach((n, i) => {
+        if (n && (plain[i] ? containsWordPrefix(low, n) : low.includes(n))) m |= 1 << i;
+      });
+      return m;
+    },
+    mul(m) {
+      let w = 0;
+      weights.forEach((x, i) => { if (m & (1 << i)) w += x; });
+      if (w < SOFT_WEIGHT) w = SOFT_WEIGHT;
+      return w * w;
+    },
+  };
 }
 
 // Strip «» markers into plain text + UTF-16 highlight spans.

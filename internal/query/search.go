@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -167,6 +168,8 @@ type sessEntry struct {
 	bestMsgTs    float64
 	matchCount   int
 	score        float64
+	base         float64 // best pre-coverage score (relaxed mode)
+	mask         uint32  // union of matched quorum terms (relaxed mode)
 }
 
 type rawHit struct {
@@ -283,7 +286,7 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
           LIMIT 120`, sp, false, false, true)
 	}
 
-	runFts := func(expr string) ([]Row, []Row) {
+	runFts := func(expr string, withText bool) ([]Row, []Row) {
 		if expr == "" {
 			return nil, nil
 		}
@@ -308,14 +311,30 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 				sessRows = runSessFts(expr)
 			}()
 		}
-		msgRows := queryRows(db, msgSelect+`,
+		textCol := ""
+		if withText {
+			textCol = ", m.text"
+		}
+		var msgRows []Row
+		if withText && len(conds) == 1 && sortMode == "best" {
+			// Unfiltered relaxed pass: let FTS5 pick the top rows by rank
+			// before the joins (sorting every OR match after the join costs
+			// 10x more on broad queries).
+			msgRows = queryRows(db, msgSelect+textCol+`, f.rank AS rank
+        FROM (SELECT rowid, rank FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank LIMIT 250) f
+        JOIN messages m ON m.rowid = f.rowid
+        JOIN sessions s ON s.key = m.session_key
+        ORDER BY f.rank ASC, m.ts DESC`, params, true, withText, true)
+		} else {
+			msgRows = queryRows(db, msgSelect+textCol+`,
                bm25(messages_fts) AS rank
         FROM messages_fts f
         JOIN messages m ON m.rowid = f.rowid
         JOIN sessions s ON s.key = m.session_key
         WHERE `+strings.Join(conds, " AND ")+`
         ORDER BY `+order+`
-        LIMIT 250`, params, true, false, true)
+        LIMIT 250`, params, true, withText, true)
+		}
 		wg.Wait()
 		return msgRows, sessRows
 	}
@@ -323,26 +342,65 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 	matchMode := "fts_and"
 	var relaxedFrom *string
 	substring := false
-	msgRows, sessRows := runFts(BuildFtsMatch(parsed.Terms, "and"))
-
+	// Stopwords never reach FTS, title boosts or highlights.
+	content := ContentTerms(parsed.Terms)
+	hlTerms := content
+	var qr *quorum
 	nonExact := 0
-	for _, t := range parsed.Terms {
+	for _, t := range content {
 		if !t.Exact {
 			nonExact++
 		}
 	}
-	if len(msgRows) == 0 && len(sessRows) == 0 && nonExact >= 2 {
-		om, os := runFts(BuildFtsMatch(parsed.Terms, "or"))
-		if len(om) > 0 || len(os) > 0 {
+	// Natural-language queries (>= 3 content terms) rarely have every word in
+	// one message, so the strict AND hits are merged with a relaxed OR pass
+	// (run concurrently) and ranked by distinct-term coverage.
+	nl := nonExact >= 3 && sortMode == "best"
+	andExpr := BuildFtsMatch(content, "and")
+	var msgRows, sessRows, om, os []Row
+	if nl {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			om, os = runFts(BuildFtsMatch(relaxedTerms(content), "or"), true)
+		}()
+		msgRows, sessRows = runFts(andExpr, false)
+		wg.Wait()
+	} else {
+		msgRows, sessRows = runFts(andExpr, false)
+		if len(msgRows) == 0 && len(sessRows) == 0 && nonExact >= 2 {
+			om, os = runFts(BuildFtsMatch(relaxedTerms(content), "or"), true)
+		}
+	}
+
+	if len(om) > 0 || len(os) > 0 {
+		if len(msgRows) == 0 && len(sessRows) == 0 {
 			msgRows, sessRows = om, os
 			matchMode = "fts_or"
 			and := "and"
 			relaxedFrom = &and
+		} else {
+			for i := range msgRows {
+				msgRows[i].AllTerms = true
+			}
+			for i := range sessRows {
+				sessRows[i].AllTerms = true
+			}
+			msgRows = mergeRows(msgRows, om, func(r *Row) string { return strconv.FormatInt(r.MsgRowid.Int64, 10) })
+			sessRows = mergeRows(sessRows, os, func(r *Row) string { return r.Key })
+			matchMode = "fts_quorum"
+		}
+		q := buildQuorum(content)
+		qr = &q
+		hlTerms = make([]Term, len(content))
+		for i, t := range content {
+			hlTerms[i] = stemTerm(t)
 		}
 	}
 
 	var longTerms []Term
-	for _, t := range parsed.Terms {
+	for _, t := range content {
 		if jsutil.Len(t.Text) >= 3 {
 			longTerms = append(longTerms, t)
 		}
@@ -449,8 +507,8 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		return s
 	}
 	titleCache := map[string]bool{}
-	lowerTerms := make([]string, len(parsed.Terms))
-	for i, t := range parsed.Terms {
+	lowerTerms := make([]string, len(hlTerms))
+	for i, t := range hlTerms {
 		lowerTerms[i] = strings.ToLower(t.Text)
 	}
 	hasTitleHit := func(key, title string) bool {
@@ -489,7 +547,20 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		if _, ok := sessionMap[r.Key]; !ok {
 			order = append(order, r.Key)
 		}
-		sessionMap[r.Key] = &sessEntry{row: r, matchCount: 1, score: score(negRank(r.Rank), r.UpdatedAt, tm, r.IsSubagent != 0)}
+		sc := score(negRank(r.Rank), r.UpdatedAt, tm, r.IsSubagent != 0)
+		var mk uint32
+		if qr != nil {
+			if r.AllTerms {
+				mk = qr.full()
+			} else {
+				mk = qr.mask(r.Title + " " + r.Project + " " + r.Cwd + " " + r.Branch + " " + r.Preview)
+			}
+			sc0 := sc
+			sc *= qr.mul(mk)
+			sessionMap[r.Key] = &sessEntry{row: r, matchCount: 1, score: sc, base: sc0, mask: mk}
+			continue
+		}
+		sessionMap[r.Key] = &sessEntry{row: r, matchCount: 1, score: sc}
 	}
 	for _, r := range msgRows {
 		if ex.has(&r) {
@@ -498,6 +569,16 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		}
 		tm := hasTitleHit(r.Key, r.Title)
 		ms := score(negRank(r.Rank), orFloat(r.Ts, r.UpdatedAt), tm, r.IsSubagent != 0)
+		base := ms
+		var mk uint32
+		if qr != nil {
+			if r.AllTerms {
+				mk = qr.full()
+			} else if r.Text != nil {
+				mk = qr.mask(*r.Text)
+			}
+			ms *= qr.mul(mk)
+		}
 		if o.Group {
 			rawHits = append(rawHits, rawHit{row: r, rowid: r.MsgRowid, text: r.Text, ts: orFloat(r.Ts, r.UpdatedAt), score: ms})
 		}
@@ -506,10 +587,14 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		cur := sessionMap[r.Key]
 		if cur == nil {
 			order = append(order, r.Key)
-			sessionMap[r.Key] = &sessEntry{row: r, bestMsgRowid: r.MsgRowid, bestMsgText: r.Text, matchedIdx: &idx, matchedRole: &rl, bestMsgTs: r.Ts, matchCount: 1, score: ms}
+			sessionMap[r.Key] = &sessEntry{row: r, bestMsgRowid: r.MsgRowid, bestMsgText: r.Text, matchedIdx: &idx, matchedRole: &rl, bestMsgTs: r.Ts, matchCount: 1, score: ms, base: base, mask: mk}
 			continue
 		}
 		cur.matchCount++
+		cur.mask |= mk
+		if base > cur.base {
+			cur.base = base
+		}
 		var better bool
 		if sortMode == "newest" {
 			better = r.Ts > cur.bestMsgTs
@@ -531,6 +616,13 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 	all := make([]*sessEntry, len(order))
 	for i, k := range order {
 		all[i] = sessionMap[k]
+		// Relaxed mode: a session's coverage is the union of its hits, so
+		// terms spread across messages still count toward the quorum.
+		if qr != nil {
+			if s := all[i].base * qr.mul(all[i].mask); s > all[i].score {
+				all[i].score = s
+			}
+		}
 	}
 	if sortMode == "newest" {
 		sort.SliceStable(all, func(i, j int) bool { return all[i].row.UpdatedAt > all[j].row.UpdatedAt })
@@ -605,7 +697,7 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 
 	top := make([]SessionSummary, 0, len(win))
 	for _, e := range win {
-		th := HighlightTerms(e.row.Title, parsed.Terms, 180, substring)
+		th := HighlightTerms(e.row.Title, hlTerms, 180, substring)
 		var body string
 		switch {
 		case e.bestMsgText != nil:
@@ -615,7 +707,7 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		default:
 			body = e.row.Preview // never null in the DB (NOT NULL DEFAULT '')
 		}
-		sn := makeSnippet(body, parsed.Terms, substring)
+		sn := makeSnippet(body, hlTerms, substring)
 		s := summaryFromRow(&e.row)
 		if th.Hit && len(th.Snippet) > 0 {
 			s.TitleSnippet = th.Snippet
@@ -644,7 +736,7 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		} else if h.rowid.Valid {
 			body = textBy[h.rowid.Int64]
 		}
-		sn := makeSnippet(body, parsed.Terms, substring)
+		sn := makeSnippet(body, hlTerms, substring)
 		msgs = append(msgs, MessageHit{
 			SessionKey: r.Key, SessionID: r.ID, Agent: r.Agent, SessionTitle: titleOrID(r.Title, r.ID),
 			Cwd: r.Cwd, Project: r.Project, Branch: r.Branch, File: r.Path, MsgIdx: r.MsgIdx, Role: r.Role,
@@ -688,6 +780,20 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 	}
 	res.Ms = elapsedMs(t0)
 	return res, nil
+}
+
+// mergeRows appends b rows not already in a (by id).
+func mergeRows(a, b []Row, id func(*Row) string) []Row {
+	seen := make(map[string]bool, len(a))
+	for i := range a {
+		seen[id(&a[i])] = true
+	}
+	for i := range b {
+		if !seen[id(&b[i])] {
+			a = append(a, b[i])
+		}
+	}
+	return a
 }
 
 func hasKey(m map[int64]string, k int64) bool { _, ok := m[k]; return ok }

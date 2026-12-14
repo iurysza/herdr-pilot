@@ -26,13 +26,17 @@ import { fileURLToPath } from "node:url";
 import {
   baseName,
   buildFtsMatch,
+  buildQuorum,
   clampMarkedSnippet,
+  contentTerms,
   extractPromptSkillNames,
   highlightTerms,
   normalizeCwd,
   parseSearchQuery,
+  relaxedTerms,
   resumeArgv,
   skillNameFromPath,
+  stemTerm,
 } from "./model.js";
 
 export const INDEX_SCHEMA_VERSION = "4";
@@ -1730,7 +1734,7 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
     now,
   });
 
-  const runFtsPass = (ftsExpr) => {
+  const runFtsPass = (ftsExpr, withText = false) => {
     if (!ftsExpr) return { msgRows: [], sessRows: [] };
     const msgConds = ["messages_fts MATCH ?", ...baseWhere.conds];
     const msgParams = [ftsExpr, ...baseWhere.params];
@@ -1742,19 +1746,32 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
     let msgRows = [];
     try {
       // Fetch lightweight columns only; hydrate full text + highlights only for top winning rows.
-      msgRows = db.prepare(`
-        SELECT s.key, s.agent, s.id, s.path, s.cwd, s.project, s.branch, s.model,
+      const sessCols = `s.key, s.agent, s.id, s.path, s.cwd, s.project, s.branch, s.model,
                s.title, s.preview, s.meta, s.parent_key, s.is_subagent,
                s.message_count, s.created_at, s.updated_at,
-               m.rowid AS msg_rowid, m.msg_idx, m.role, m.ts,
-               bm25(messages_fts) AS rank
-        FROM messages_fts f
-        JOIN messages m ON m.rowid = f.rowid
-        JOIN sessions s ON s.key = m.session_key
-        WHERE ${msgConds.join(" AND ")}
-        ORDER BY ${orderSql}
-        LIMIT 250
-      `).all(...msgParams);
+               m.rowid AS msg_rowid, m.msg_idx, m.role, m.ts${withText ? ", m.text" : ""}`;
+      if (withText && msgConds.length === 1 && sort !== "newest") {
+        // Unfiltered relaxed pass: FTS5 picks the top rows by rank before the
+        // joins (sorting every OR match after the join costs 10x more).
+        msgRows = db.prepare(`
+          SELECT ${sessCols}, f.rank AS rank
+          FROM (SELECT rowid, rank FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank LIMIT 250) f
+          JOIN messages m ON m.rowid = f.rowid
+          JOIN sessions s ON s.key = m.session_key
+          ORDER BY f.rank ASC, m.ts DESC
+        `).all(...msgParams);
+      } else {
+        msgRows = db.prepare(`
+          SELECT ${sessCols},
+                 bm25(messages_fts) AS rank
+          FROM messages_fts f
+          JOIN messages m ON m.rowid = f.rowid
+          JOIN sessions s ON s.key = m.session_key
+          WHERE ${msgConds.join(" AND ")}
+          ORDER BY ${orderSql}
+          LIMIT 250
+        `).all(...msgParams);
+      }
     } catch {
       msgRows = [];
     }
@@ -1786,22 +1803,41 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
   let matchMode = "fts_and";
   let relaxedFrom = null;
   let substringMode = false;
-  let { msgRows, sessRows } = runFtsPass(buildFtsMatch(parsed.terms, "and"));
-
-  // Single automatic OR fallback when strict AND returns 0 hits and >= 2 non-exact terms.
-  const nonExactCount = parsed.terms.filter((t) => !t.exact).length;
-  if (msgRows.length === 0 && sessRows.length === 0 && nonExactCount >= 2) {
-    const orRes = runFtsPass(buildFtsMatch(parsed.terms, "or"));
-    if (orRes.msgRows.length > 0 || orRes.sessRows.length > 0) {
+  // Stopwords never reach FTS, title boosts or highlights.
+  const content = contentTerms(parsed.terms);
+  let hlTerms = content;
+  let quorum = null;
+  const nonExactCount = content.filter((t) => !t.exact).length;
+  // Natural-language queries (>= 3 content terms) rarely have every word in
+  // one message: merge strict AND hits with a relaxed OR pass, ranked by
+  // distinct-term coverage. Otherwise OR is only the 0-hit fallback.
+  const nl = nonExactCount >= 3 && sort !== "newest";
+  let { msgRows, sessRows } = runFtsPass(buildFtsMatch(content, "and"));
+  let orRes = { msgRows: [], sessRows: [] };
+  if (nl || (msgRows.length === 0 && sessRows.length === 0 && nonExactCount >= 2)) {
+    orRes = runFtsPass(buildFtsMatch(relaxedTerms(content), "or"), true);
+  }
+  if (orRes.msgRows.length > 0 || orRes.sessRows.length > 0) {
+    if (msgRows.length === 0 && sessRows.length === 0) {
       msgRows = orRes.msgRows;
       sessRows = orRes.sessRows;
       matchMode = "fts_or";
       relaxedFrom = "and";
+    } else {
+      for (const r of msgRows) r.allTerms = true;
+      for (const r of sessRows) r.allTerms = true;
+      const seenMsg = new Set(msgRows.map((r) => r.msg_rowid));
+      const seenSess = new Set(sessRows.map((r) => r.key));
+      msgRows = [...msgRows, ...orRes.msgRows.filter((r) => !seenMsg.has(r.msg_rowid))];
+      sessRows = [...sessRows, ...orRes.sessRows.filter((r) => !seenSess.has(r.key))];
+      matchMode = "fts_quorum";
     }
+    quorum = buildQuorum(content);
+    hlTerms = content.map(stemTerm);
   }
 
   // Trigram fallback on sessions_trigram for substrings >= 3 chars.
-  const longTerms = parsed.terms.filter((t) => t.text.length >= 3);
+  const longTerms = content.filter((t) => t.text.length >= 3);
   if (msgRows.length === 0 && sessRows.length === 0 && longTerms.length > 0) {
     substringMode = true;
     const triQueries = [
@@ -1886,7 +1922,7 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
   const hasTitleHit = (key, title) => {
     if (titleMatchCache.has(key)) return titleMatchCache.get(key);
     const low = String(title || "").toLowerCase();
-    const hit = parsed.terms.some((t) => low.includes(t.text.toLowerCase()));
+    const hit = hlTerms.some((t) => low.includes(t.text.toLowerCase()));
     titleMatchCache.set(key, hit);
     return hit;
   };
@@ -1902,8 +1938,16 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
       continue;
     }
     const titleMatched = hasTitleHit(r.key, r.title);
-    const sc = scoreItem(-Number(r.rank || -1), r.updated_at, titleMatched, Boolean(r.is_subagent));
+    let sc = scoreItem(-Number(r.rank || -1), r.updated_at, titleMatched, Boolean(r.is_subagent));
+    const base = sc;
+    let mask = 0;
+    if (quorum) {
+      mask = r.allTerms ? quorum.full : quorum.mask(`${r.title} ${r.project} ${r.cwd} ${r.branch} ${r.preview}`);
+      sc *= quorum.mul(mask);
+    }
     sessionMap.set(r.key, {
+      base,
+      mask,
       row: r,
       titleMatched,
       bestMsgRowid: null,
@@ -1922,7 +1966,13 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
       continue;
     }
     const titleMatched = hasTitleHit(r.key, r.title);
-    const msgScore = scoreItem(-Number(r.rank || -1), r.ts || r.updated_at, titleMatched, Boolean(r.is_subagent));
+    let msgScore = scoreItem(-Number(r.rank || -1), r.ts || r.updated_at, titleMatched, Boolean(r.is_subagent));
+    const base = msgScore;
+    let mask = 0;
+    if (quorum) {
+      mask = r.allTerms ? quorum.full : quorum.mask(r.text);
+      msgScore *= quorum.mul(mask);
+    }
 
     if (group) {
       rawMessageHits.push({
@@ -1946,9 +1996,13 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
         bestMsgTs: Number(r.ts) || 0,
         matchCount: 1,
         score: msgScore,
+        base,
+        mask,
       });
     } else {
       cur.matchCount++;
+      cur.mask |= mask;
+      if (base > cur.base) cur.base = base;
       const better = sort === "newest"
         ? (Number(r.ts) || 0) > (cur.bestMsgTs || 0)
         : (cur.matchedMsgIdx === null || msgScore > cur.score);
@@ -1964,6 +2018,14 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
   }
 
   const allSessions = [...sessionMap.values()];
+  // Relaxed mode: a session's coverage is the union of its hits, so terms
+  // spread across messages still count toward the quorum.
+  if (quorum) {
+    for (const e of allSessions) {
+      const sc = e.base * quorum.mul(e.mask);
+      if (sc > e.score) e.score = sc;
+    }
+  }
   if (sort === "newest") {
     allSessions.sort((a, b) => (Number(b.row.updated_at) || 0) - (Number(a.row.updated_at) || 0));
   } else {
@@ -2006,9 +2068,9 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
   }
 
   const topSessions = winningSessions.map((e) => {
-    const titleHl = highlightTerms(e.row.title || "", parsed.terms, { max: 180, substring: substringMode });
+    const titleHl = highlightTerms(e.row.title || "", hlTerms, { max: 180, substring: substringMode });
     const bodyText = e.bestMsgText ?? (e.bestMsgRowid != null ? textByRowid.get(e.bestMsgRowid) : null) ?? e.row.preview ?? e.row.title ?? "";
-    const snip = makeSnippet(bodyText, parsed.terms, "", substringMode);
+    const snip = makeSnippet(bodyText, hlTerms, "", substringMode);
     return rowToSessionSummary(e.row, {
       titleSnippet: titleHl.hit ? titleHl.snippet : "",
       titleHighlights: titleHl.hit ? titleHl.highlights : [],
@@ -2024,7 +2086,7 @@ export function querySearchSessions(db, rawQuery = "", opts = {}) {
   const topMessages = winningMessages.map((h) => {
     const r = h.row;
     const bodyText = h.text ?? textByRowid.get(h.msgRowid) ?? "";
-    const snip = makeSnippet(bodyText, parsed.terms, "", substringMode);
+    const snip = makeSnippet(bodyText, hlTerms, "", substringMode);
     return {
       sessionKey: r.key,
       sessionId: r.id,
@@ -2282,7 +2344,8 @@ export function queryFacets(db, opts = {}) {
   // If a free-text query is active, narrow facets to sessions matching that query.
   let matchedKeys = null;
   if (parsed.terms.length > 0) {
-    const ftsAnd = buildFtsMatch(parsed.terms, "and");
+    const content = contentTerms(parsed.terms);
+    const ftsAnd = buildFtsMatch(content, "and");
     const keys = new Set();
     const collect = (expr) => {
       if (!expr) return;
@@ -2298,11 +2361,12 @@ export function queryFacets(db, opts = {}) {
       } catch { /* ignore */ }
     };
     collect(ftsAnd);
-    if (keys.size === 0 && parsed.terms.filter((t) => !t.exact).length >= 2) {
-      collect(buildFtsMatch(parsed.terms, "or"));
+    const nonExact = content.filter((t) => !t.exact).length;
+    if (nonExact >= 3 || (keys.size === 0 && nonExact >= 2)) {
+      collect(buildFtsMatch(relaxedTerms(content), "or"));
     }
     if (keys.size === 0) {
-      const longTerms = parsed.terms.filter((t) => t.text.length >= 3);
+      const longTerms = content.filter((t) => t.text.length >= 3);
       if (longTerms.length > 0) {
         const tri = longTerms.map((t) => `"${t.text.replace(/"/g, " ")}"`).join(" AND ");
         try {

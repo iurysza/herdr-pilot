@@ -200,6 +200,9 @@ type Row struct {
 	Ts                                                                                 float64
 	Text                                                                               *string
 	Rank                                                                               float64
+	// AllTerms marks rows from the strict AND pass in quorum mode: they
+	// cover every content term, so no text scan is needed.
+	AllTerms bool
 }
 
 const sessCols = `s.key, s.agent, s.id, s.path, s.cwd, s.project, s.branch, s.model,

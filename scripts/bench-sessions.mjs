@@ -2,6 +2,7 @@
 // Benchmarks the warm pilot-sessions daemon (Go or Node) on a DB copy.
 // Usage: node scripts/bench-sessions.mjs --engine go|node --db <copy.sqlite>
 //          [--bin bin/pilot-sessions-native] [--n 200] [--watch] [--settle-ms 3000]
+//          [--queries "q1|q2"]
 // Never point --db at the live ~/.cache/pilot/sessions.sqlite.
 import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -27,7 +28,7 @@ const watch = argv.includes("--watch");
 const settleMs = Number(opt("settle-ms", 3000));
 const bin = resolve(opt("bin", join(root, "bin/pilot-sessions-native")));
 const stateDir = mkdtempSync(join(tmpdir(), `psb-${engine}-`));
-const QUERIES = ["herdr", "pilot daemon", "sqlite fts5", "worktree rebase", "inbox question",
+const QUERIES = opt("queries") ? opt("queries").split("|") : ["herdr", "pilot daemon", "sqlite fts5", "worktree rebase", "inbox question",
   "memory leak", "agents2 pin", "golden parity", "tags jsonl", "thoughtbox", "neon", "compaction"];
 
 const median = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };

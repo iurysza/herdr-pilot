@@ -194,7 +194,8 @@ func BuildFtsMatch(terms []Term, mode string) string {
 		if txt == "" {
 			continue
 		}
-		if t.Exact {
+		// Prefix wildcard only from 3 chars: "on"* would match one/only.
+		if t.Exact || jsutil.Len(txt) < 3 {
 			parts = append(parts, `"`+txt+`"`)
 		} else {
 			parts = append(parts, `"`+txt+`"*`)

@@ -837,6 +837,13 @@ async function main() {
     assert.ok(!andExpr.includes('"exact phrase"*'), "exact phrases do not get prefix wildcard");
     const orExpr = model.buildFtsMatch([{ text: "alpha", exact: false }, { text: "beta", exact: false }], "or");
     assert.equal(orExpr, '"alpha"* OR "beta"*');
+    assert.equal(model.buildFtsMatch([{ text: "on" }, { text: "video" }], "or"), '"on" OR "video"*', "no prefix wildcard under 3 chars");
+    const nl = model.contentTerms(model.parseSearchQuery("Agent that worked on my workflow setup video").terms);
+    assert.deepEqual(nl.map((t) => t.text), ["Agent", "worked", "workflow", "setup", "video"]);
+    assert.deepEqual(model.relaxedTerms(nl).map((t) => t.text), ["workflow", "setup", "video"]);
+    assert.deepEqual(model.contentTerms(model.parseSearchQuery("the on my").terms).map((t) => t.text), ["the", "on", "my"]);
+    const qm = model.buildQuorum([{ text: "on" }, { text: "video" }]);
+    assert.equal(qm.mask("only one videos here"), 0b10);
 
     const spans = model.computeHighlightSpans("Hello «Native» «Rust» world");
     assert.equal(spans.plain, "Hello Native Rust world");
