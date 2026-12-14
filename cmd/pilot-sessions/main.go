@@ -1,7 +1,9 @@
 // Command pilot-sessions is the native query and indexing engine for the Pilot
 // session index. It reads and writes the same v4 SQLite DB as
-// mod/pilot/session-index.mjs and prints the same JSON. The warm TCP daemon
-// stays in Node until Slice 3.
+// mod/pilot/session-index.mjs and prints the same JSON. `serve` runs the warm
+// loopback TCP daemon (internal/daemon), wire compatible with
+// mod/pilot/session-daemon.mjs; query commands use it when it is healthy for
+// the same --db, and run in-process otherwise (or with --direct/--no-daemon).
 //
 // Exit codes: 0 ok, 1 runtime error or not found, 2 usage / invalid request.
 package main
@@ -25,7 +27,7 @@ import (
 	"github.com/iurysza/herdr-pilot/internal/tags"
 )
 
-const usage = "Usage: pilot-sessions <search|read|list|facets|skill-counts|stats|tag|sync> [flags]\n"
+const usage = "Usage: pilot-sessions <search|read|list|facets|skill-counts|stats|tag|sync|serve> [flags]\n"
 
 var (
 	repeatable = map[string]bool{"exclude-session": true, "tag": true}
@@ -180,11 +182,16 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	cmd := a.pos[0]
 	switch cmd {
 	case "search", "read", "context", "list", "facets", "skill-counts", "stats", "tag", "sync":
+	case "serve":
+		return runServe(a, stdout)
 	default:
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
 	dbPath := or(a.str("db"), defaultDBPath())
+	if code, ok := viaDaemon(cmd, a, dbPath, stdout); ok {
+		return code
+	}
 	code, err := dispatch(cmd, a, dbPath, stdout)
 	if err != nil {
 		if ee, ok := err.(exitErr); ok {
