@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -126,6 +127,30 @@ func ClampMarkedSnippet(marked jsutil.U16, max int) Snippet {
 	return Snippet{Snippet: MarkHighlightSpans(p, spans), Plain: p, Highlights: spans}
 }
 
+// Compiling the Unicode-folded highlight regex dominated search allocations
+// (one compile per snippet). Patterns depend only on the query terms, so a
+// tiny bounded cache shared across requests removes that cost.
+const regexCacheMax = 64
+
+var (
+	regexCacheMu sync.Mutex
+	regexCache   = map[string]*regexp.Regexp{}
+)
+
+func cachedRegexp(pattern string) *regexp.Regexp {
+	regexCacheMu.Lock()
+	defer regexCacheMu.Unlock()
+	if re, ok := regexCache[pattern]; ok {
+		return re
+	}
+	if len(regexCache) >= regexCacheMax {
+		clear(regexCache)
+	}
+	re := regexp.MustCompile(pattern)
+	regexCache[pattern] = re
+	return re
+}
+
 func isLN(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }
 
 func splitWordPieces(w string) []string {
@@ -165,12 +190,11 @@ func HighlightTerms(text string, terms []Term, max int, substring bool) Snippet 
 		return fallback()
 	}
 	body := "(?:" + strings.Join(alts, "|") + ")"
-	var re *regexp.Regexp
-	if substring {
-		re = regexp.MustCompile("(?i)" + body)
-	} else {
-		re = regexp.MustCompile("(?i)" + body + `[\p{L}\p{N}_]*`)
+	pattern := "(?i)" + body
+	if !substring {
+		pattern += `[\p{L}\p{N}_]*`
 	}
+	re := cachedRegexp(pattern)
 	s := flat.String()
 	var out strings.Builder
 	last := 0

@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iurysza/herdr-pilot/internal/jsutil"
@@ -266,6 +267,22 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 	base := buildSessionWhere(eff, "s", now)
 	roleFilter := role == "user" || role == "assistant"
 
+	runSessFts := func(expr string) []Row {
+		sc := append([]string{"sessions_fts MATCH ?"}, base.conds...)
+		sp := append([]any{expr}, base.params...)
+		so := "rank ASC, s.updated_at DESC"
+		if sortMode == "newest" {
+			so = "s.updated_at DESC"
+		}
+		return queryRows(db, `SELECT `+sessCols+`,
+                 bm25(sessions_fts, 4.0, 2.0, 0.5, 1.5, 1.0) AS rank
+          FROM sessions_fts f
+          JOIN sessions s ON s.rowid = f.rowid
+          WHERE `+strings.Join(sc, " AND ")+`
+          ORDER BY `+so+`
+          LIMIT 120`, sp, false, false, true)
+	}
+
 	runFts := func(expr string) ([]Row, []Row) {
 		if expr == "" {
 			return nil, nil
@@ -280,6 +297,17 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		if sortMode == "newest" {
 			order = "m.ts DESC, s.updated_at DESC"
 		}
+		// The sessions_fts query is independent of the messages_fts one;
+		// run it on a second pooled connection (the daemon read pool has 4).
+		var sessRows []Row
+		var wg sync.WaitGroup
+		if role == "all" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sessRows = runSessFts(expr)
+			}()
+		}
 		msgRows := queryRows(db, msgSelect+`,
                bm25(messages_fts) AS rank
         FROM messages_fts f
@@ -288,22 +316,7 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
         WHERE `+strings.Join(conds, " AND ")+`
         ORDER BY `+order+`
         LIMIT 250`, params, true, false, true)
-		var sessRows []Row
-		if role == "all" {
-			sc := append([]string{"sessions_fts MATCH ?"}, base.conds...)
-			sp := append([]any{expr}, base.params...)
-			so := "rank ASC, s.updated_at DESC"
-			if sortMode == "newest" {
-				so = "s.updated_at DESC"
-			}
-			sessRows = queryRows(db, `SELECT `+sessCols+`,
-                 bm25(sessions_fts, 4.0, 2.0, 0.5, 1.5, 1.0) AS rank
-          FROM sessions_fts f
-          JOIN sessions s ON s.rowid = f.rowid
-          WHERE `+strings.Join(sc, " AND ")+`
-          ORDER BY `+so+`
-          LIMIT 120`, sp, false, false, true)
-		}
+		wg.Wait()
 		return msgRows, sessRows
 	}
 
@@ -621,7 +634,6 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 		s.Score = &sc
 		top = append(top, s)
 	}
-	attachSessionTags(db, top)
 
 	msgs := make([]MessageHit, 0, len(winMsgs))
 	for _, h := range winMsgs {
@@ -640,12 +652,26 @@ func Search(db *sql.DB, query string, o SearchOpts) (SearchResult, error) {
 			ParentKey: nullIfEmpty(r.ParentKey), Score: jsutil.ToFixed(h.score, 4),
 		})
 	}
-	if len(msgs) > 0 {
-		keys := make([]string, len(msgs))
+	// One tag lookup for both session and message hits.
+	if len(top) > 0 || len(msgs) > 0 {
+		keys := make([]string, 0, len(top)+len(msgs))
+		seen := make(map[string]bool, len(top)+len(msgs))
+		for i := range top {
+			if !seen[top[i].Key] {
+				seen[top[i].Key] = true
+				keys = append(keys, top[i].Key)
+			}
+		}
 		for i := range msgs {
-			keys[i] = msgs[i].SessionKey
+			if !seen[msgs[i].SessionKey] {
+				seen[msgs[i].SessionKey] = true
+				keys = append(keys, msgs[i].SessionKey)
+			}
 		}
 		tags := LoadTags(db, keys)
+		for i := range top {
+			top[i].Tags = tags[top[i].Key]
+		}
 		for i := range msgs {
 			msgs[i].Tags = tags[msgs[i].SessionKey]
 		}

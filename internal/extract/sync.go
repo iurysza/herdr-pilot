@@ -109,25 +109,38 @@ func FindDirty(db *sql.DB, candidates []Candidate, agent string) (dirty []Candid
 	type sig struct{ mtime, size int64 }
 	existing := make(map[string]sig, len(candidates))
 
-	var rows *sql.Rows
-	if wantAll {
-		rows, err = db.Query(`SELECT key, file_mtime, file_size FROM sessions`)
-	} else {
-		rows, err = db.Query(`SELECT key, file_mtime, file_size FROM sessions WHERE agent = ?`, agent)
-	}
-	if err != nil {
-		return nil, 0, err
-	}
-	for rows.Next() {
-		var k string
-		var m, s int64
-		if err := rows.Scan(&k, &m, &s); err != nil {
-			rows.Close()
-			return nil, 0, err
+	// Look up only the candidates' keys (PK lookups in IN batches) instead of
+	// scanning every indexed session: the 20 s recent-only poll has a few
+	// hundred candidates against thousands of rows, and the full scan was most
+	// of its allocations.
+	const batch = 500
+	for lo := 0; lo < len(candidates); lo += batch {
+		hi := min(lo+batch, len(candidates))
+		args := make([]any, 0, hi-lo+1)
+		for _, c := range candidates[lo:hi] {
+			args = append(args, c.Key)
 		}
-		existing[k] = sig{m, s}
+		q := `SELECT key, file_mtime, file_size FROM sessions WHERE key IN (` +
+			strings.TrimSuffix(strings.Repeat("?,", hi-lo), ",") + `)`
+		if !wantAll {
+			q += ` AND agent = ?`
+			args = append(args, agent)
+		}
+		rows, qerr := db.Query(q, args...)
+		if qerr != nil {
+			return nil, 0, qerr
+		}
+		for rows.Next() {
+			var k string
+			var m, s int64
+			if err := rows.Scan(&k, &m, &s); err != nil {
+				rows.Close()
+				return nil, 0, err
+			}
+			existing[k] = sig{m, s}
+		}
+		rows.Close()
 	}
-	rows.Close()
 
 	dirty = make([]Candidate, 0, len(candidates))
 	for _, c := range candidates {

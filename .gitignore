@@ -1,3 +1,6 @@
 .DS_Store
 gpui-kit.d.ts
+# Native Go build output (scripts/build-native.sh)
 bin/pilot-sessions-native
+/pilot-sessions
+*.test

@@ -4,9 +4,16 @@ Native query and indexing engine for the Pilot session index. It reads and
 writes the v4 SQLite DB shared with `mod/pilot/session-index.mjs` and prints
 the same JSON. Slice 1 covers queries and tags; Slice 2 adds streaming
 6-harness extractors, parallel `sync`, tag ledger ingestion and live `hc` label
-harvest. The warm TCP daemon stays in Node until Slice 3.
+harvest. Slice 3 adds the warm loopback TCP daemon (`serve`). Slice 4 makes it
+the default: `bin/pilot-sessions` and the Pilot overlay prefer the native binary
+and fall back to `mod/pilot/session-index.mjs` when none is installed.
 
-Build: `scripts/build-native.sh [out]` (CGO, `-tags sqlite_fts5`, `mattn/go-sqlite3`).
+Build: `scripts/build-native.sh [out]` (CGO, `-tags sqlite_fts5`, `mattn/go-sqlite3`,
+`-trimpath -ldflags="-s -w"`). Default output `bin/pilot-sessions-native` is git-ignored.
+
+Benchmark (warm daemon, Go vs Node, on a DB copy):
+`node scripts/bench-sessions.mjs --engine go|node --db /tmp/copy.sqlite [--watch]`.
+In-process query bench: `PILOT_BENCH_DB=/tmp/copy.sqlite go test -tags sqlite_fts5 -run x -bench SearchRealDB ./internal/query/`.
 
 Commands: `search`, `read` (`context`), `list`, `facets`, `skill-counts`, `stats`, `tag`, `sync`.
 Exit codes: `0` ok, `1` runtime error or session not found, `2` usage or invalid request.

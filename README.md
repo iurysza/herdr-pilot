@@ -64,7 +64,16 @@ flowchart LR
 
 ## Standalone CLI
 
-`bin/pilot-sessions` exposes the incremental SQLite FTS5 index to any shell or agent as JSON (requires Node 22.5+):
+`bin/pilot-sessions` exposes the incremental SQLite FTS5 index to any shell or agent as JSON. It runs the native Go binary when one is built and falls back to the Node indexer (Node 22.5+) otherwise.
+
+### Native binary (recommended)
+
+```sh
+scripts/build-native.sh                                    # -> bin/pilot-sessions-native (git-ignored)
+scripts/build-native.sh ~/.local/bin/pilot-sessions-native # or install where Pilot looks first
+```
+
+Needs Go and a C toolchain (CGO, `-tags sqlite_fts5`). The launcher and the Pilot overlay look for the binary in this order: `$PILOT_SESSIONS_BIN` (launcher only), `~/.local/bin/pilot-sessions-native`, `~/.cache/pilot/pilot-sessions`, `bin/pilot-sessions-native`. Same DB, same JSON, same daemon protocol as Node. See [`cmd/pilot-sessions/README.md`](cmd/pilot-sessions/README.md).
 
 ```sh
 ./bin/pilot-sessions sync                                  # incrementally index all 6 harnesses

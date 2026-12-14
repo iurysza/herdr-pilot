@@ -76,6 +76,7 @@ const SKILL_LIST_H = 376;
 const SESSION_BODY_H = 384;
 const DETAIL_VIEW_H = 460;
 const CACHE_TTL_MS = 15000;
+let sessionsCmdCache = null; // Promise<[cmd, leadingArgs]>
 const SESSION_CACHE_TTL_MS = 8000;
 const SESSION_DAEMON_VERSION = 2;
 
@@ -370,6 +371,21 @@ export default class Pilot extends View {
     return `${appHome()}/mods/pilot`;
   }
 
+  // Prefer the native Go pilot-sessions binary; fall back to the Node indexer.
+  // Resolved once per process: [cmd, leadingArgs].
+  sessionsCommand() {
+    const script = `${this.scriptsDir()}/session-index.mjs`;
+    sessionsCmdCache ??= (async () => {
+      const cands = [`${home()}/.local/bin/pilot-sessions-native`, `${home()}/.cache/pilot/pilot-sessions`, `${this.scriptsDir()}/../../bin/pilot-sessions-native`];
+      for (const bin of cands) {
+        const r = await exec("/bin/test", ["-x", bin], { timeout: 1000 }).catch(() => null);
+        if (r?.code === 0) return [bin, []];
+      }
+      return ["node", [script]];
+    })();
+    return sessionsCmdCache;
+  }
+
   hydrateTargetAndSkills(cx) {
     cx.spawn(async (cx) => {
       // Refine harness detection via `hc get` in case the terminal's foreground argv is richer than `terminals()`.
@@ -432,8 +448,8 @@ export default class Pilot extends View {
     }
     cx.spawn(async (cx) => {
       try {
-        const script = `${this.scriptsDir()}/session-index.mjs`;
-        const r = await exec("node", [script, "skill-counts", "--agent", this.target.agent || "all"], { timeout: 6000 });
+        const [cmd, lead] = await this.sessionsCommand();
+        const r = await exec(cmd, [...lead, "skill-counts", "--agent", this.target.agent || "all"], { timeout: 6000 });
         if (r.code === 0 && r.stdout.trim()) {
           const data = JSON.parse(r.stdout);
           if (data.ok && data.counts && typeof data.counts === "object") {
@@ -570,8 +586,8 @@ export default class Pilot extends View {
         } catch { /* fall through to cold start */ }
 
         // Cold path: start detached warm daemon once.
-        const script = `${this.scriptsDir()}/session-index.mjs`;
-        const r = await exec("node", [script, "serve", "--detach"], { timeout: 6000 });
+        const [cmd, lead] = await this.sessionsCommand();
+        const r = await exec(cmd, [...lead, "serve", "--detach"], { timeout: 6000 });
         if (this.closed || r.code !== 0 || !r.stdout.trim()) return false;
         const info = JSON.parse(r.stdout.trim());
         if (!info?.ok || !info.port) return false;
@@ -618,9 +634,9 @@ export default class Pilot extends View {
   }
 
   async cliFallbackRequest(op, params) {
-    const script = `${this.scriptsDir()}/session-index.mjs`;
-    const argv = [script, op, ...paramsToCliArgs(params), "--direct", "--no-daemon"];
-    const r = await exec("node", argv, { timeout: 8000 });
+    const [cmd, lead] = await this.sessionsCommand();
+    const argv = [...lead, op, ...paramsToCliArgs(params), "--direct", "--no-daemon"];
+    const r = await exec(cmd, argv, { timeout: 8000 });
     if (r.code !== 0 || !r.stdout.trim()) {
       throw new Error((r.stderr || r.stdout || `session-index ${op} failed`).trim());
     }

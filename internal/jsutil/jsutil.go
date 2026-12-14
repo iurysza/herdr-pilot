@@ -18,10 +18,34 @@ import (
 type U16 []uint16
 
 // ToU16 converts a Go (UTF-8) string to UTF-16 code units.
-func ToU16(s string) U16 { return U16(utf16.Encode([]rune(s))) }
+// Same result as utf16.Encode([]rune(s)) (invalid UTF-8 -> U+FFFD) without
+// the intermediate rune slice.
+func ToU16(s string) U16 {
+	out := make(U16, 0, len(s))
+	for _, r := range s {
+		out = utf16.AppendRune(out, r)
+	}
+	return out
+}
 
-// String decodes to UTF-8; lone surrogates become U+FFFD.
-func (u U16) String() string { return string(utf16.Decode(u)) }
+// String decodes to UTF-8; lone surrogates become U+FFFD. Same result as
+// string(utf16.Decode(u)) without the intermediate rune slice.
+func (u U16) String() string {
+	buf := make([]byte, 0, len(u)+len(u)/2)
+	for i := 0; i < len(u); i++ {
+		c := rune(u[i])
+		switch {
+		case c < 0xD800 || c > 0xDFFF:
+			buf = utf8.AppendRune(buf, c)
+		case c < 0xDC00 && i+1 < len(u) && u[i+1] >= 0xDC00 && u[i+1] <= 0xDFFF:
+			buf = utf8.AppendRune(buf, utf16.DecodeRune(c, rune(u[i+1])))
+			i++
+		default:
+			buf = utf8.AppendRune(buf, utf8.RuneError)
+		}
+	}
+	return string(buf)
+}
 
 // Len is the JS `.length`.
 func Len(s string) int {

@@ -2,6 +2,18 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Prefer the native Go binary (scripts/build-native.sh); fall back to Node.
+for cand in \
+  "${PILOT_SESSIONS_BIN:-}" \
+  "$HOME/.local/bin/pilot-sessions-native" \
+  "$HOME/.cache/pilot/pilot-sessions" \
+  "$ROOT/bin/pilot-sessions-native"
+do
+  if [ -n "$cand" ] && [ -x "$cand" ] && [ ! -d "$cand" ]; then
+    exec "$cand" "$@"
+  fi
+done
+
 find_node() {
   if command -v node >/dev/null 2>&1; then
     command -v node
