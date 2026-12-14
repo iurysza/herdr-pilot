@@ -1570,3 +1570,308 @@ export function buildSequentialSendExec(sourcePath, terminal, commands, { cols =
     ],
   };
 }
+
+// ---- Session Search v2: query parsing, FTS building, highlights, UI state (pure) ----
+
+export const SEARCH_AGENT_IDS = ["pi", "claude", "codex", "cursor", "agy", "opencode"];
+const QUERY_OP_ALIASES = { agent: "agent", harness: "agent", in: "agent", project: "project", proj: "project", days: "days", branch: "branch", role: "role" };
+const AGENT_ALIASES = { "claude-code": "claude", antigravity: "agy", gemini: "agy", "cursor-agent": "cursor" };
+
+function cleanTermText(s) {
+  return String(s ?? "").replace(/["*():^\\{}[\]]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+// Parse raw search box text into free-text terms plus inline filter operators.
+// Terms: { text, phrase, exact } — `exact` for user-quoted phrases, `phrase` for identifiers with -./_ .
+export function parseSearchQuery(raw) {
+  const filters = { agent: null, project: null, days: null, branch: null, role: "all" };
+  const terms = [];
+  const src = typeof raw === "string" ? raw : "";
+  const re = /([A-Za-z]+):("([^"]*)"?|\S*)|"([^"]*)("?)|(\S+)/g;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (m[1] !== undefined) {
+      const op = QUERY_OP_ALIASES[m[1].toLowerCase()];
+      const val = (m[3] !== undefined ? m[3] : m[2] || "").trim();
+      if (op && val) {
+        const low = val.toLowerCase();
+        if (op === "agent") {
+          const id = AGENT_ALIASES[low] || low;
+          if (SEARCH_AGENT_IDS.includes(id)) filters.agent = id;
+        } else if (op === "days") {
+          const n = Math.floor(Number(val));
+          if (Number.isFinite(n) && n > 0) filters.days = n;
+        } else if (op === "role") {
+          if (low === "user" || low === "assistant" || low === "all") filters.role = low;
+        } else {
+          filters[op] = val;
+        }
+        continue;
+      }
+      if (op && !val) continue; // half-typed operator ("agent:")
+      const t = cleanTermText(m[0]);
+      if (t) terms.push({ text: t, phrase: /[-./_:]/.test(m[0]), exact: false });
+      continue;
+    }
+    if (m[4] !== undefined) {
+      const closed = m[5] === '"';
+      const t = cleanTermText(m[4]);
+      if (!t) continue;
+      if (closed) terms.push({ text: t, phrase: true, exact: true });
+      else for (const w of t.split(" ")) terms.push({ text: w, phrase: /[-./_]/.test(w), exact: false });
+      continue;
+    }
+    const tok = m[6];
+    const t = cleanTermText(tok);
+    if (!t) continue;
+    terms.push({ text: /^(AND|OR|NOT|NEAR)$/.test(t) ? t.toLowerCase() : t, phrase: /[-./_]/.test(t) || t.includes(" "), exact: false });
+  }
+  const text = terms.map((x) => (x.exact ? `"${x.text}"` : x.text)).join(" ");
+  return { text, terms: terms.slice(0, 12), filters };
+}
+
+// FTS5 MATCH expression from parsed terms. mode: "and" | "or".
+export function buildFtsMatch(terms, mode = "and") {
+  if (!Array.isArray(terms) || !terms.length) return "";
+  const parts = terms
+    .map((t) => String(t?.text ?? "").replace(/"/g, " ").trim())
+    .map((txt, i) => (txt ? (terms[i].exact ? `"${txt}"` : `"${txt}"*`) : ""))
+    .filter(Boolean);
+  return parts.join(mode === "or" ? " OR " : " AND ");
+}
+
+// Strip «» markers into plain text + UTF-16 highlight spans.
+export function computeHighlightSpans(marked) {
+  const src = typeof marked === "string" ? marked : "";
+  let plain = "";
+  const highlights = [];
+  let open = -1;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "«") { if (open < 0) open = plain.length; continue; }
+    if (ch === "»") {
+      if (open >= 0 && plain.length > open) highlights.push({ start: open, end: plain.length });
+      open = -1;
+      continue;
+    }
+    plain += ch;
+  }
+  if (open >= 0 && plain.length > open) highlights.push({ start: open, end: plain.length });
+  return { plain, highlights };
+}
+
+export function markHighlightSpans(plain, highlights) {
+  let out = "", last = 0;
+  for (const h of highlights || []) {
+    if (h.start < last || h.end <= h.start) continue;
+    out += plain.slice(last, h.start) + "«" + plain.slice(h.start, h.end) + "»";
+    last = h.end;
+  }
+  return out + plain.slice(last);
+}
+
+// Clamp a «»-marked snippet to max chars, centered on the first hit, keeping markers balanced.
+export function clampMarkedSnippet(marked, max = 240) {
+  const flat = String(marked ?? "").replace(/\s+/g, " ").trim();
+  const { plain, highlights } = computeHighlightSpans(flat);
+  if (plain.length <= max) return { snippet: flat, plain, highlights };
+  const first = highlights[0]?.start ?? 0;
+  let start = Math.max(0, Math.min(first - Math.floor(max / 3), plain.length - max));
+  let end = Math.min(plain.length, start + max);
+  const pre = start > 0 && !plain.slice(0, start).endsWith("…") ? "…" : "";
+  const suf = end < plain.length && !plain.slice(end).startsWith("…") ? "…" : "";
+  const body = plain.slice(start + (pre ? 1 : 0), end - (suf ? 1 : 0));
+  const shift = start + (pre ? 1 : 0) - pre.length;
+  const spans = highlights
+    .map((h) => ({ start: h.start - shift, end: h.end - shift }))
+    .map((h) => ({ start: Math.max(pre.length, h.start), end: Math.min(pre.length + body.length, h.end) }))
+    .filter((h) => h.end > h.start);
+  const p = pre + body + suf;
+  return { snippet: markHighlightSpans(p, spans), plain: p, highlights: spans };
+}
+
+// Flatten grouped results into navigable rows. Headers are never selectable.
+export function sessionResultRows(results, { sessionLimit = 3, messageLimit = 20 } = {}) {
+  const rows = [];
+  const sessions = (results?.sessions || []).slice(0, sessionLimit);
+  const messages = (results?.messages || []).slice(0, messageLimit);
+  if (sessions.length) {
+    rows.push({ kind: "header", label: "Sessions" });
+    for (const s of sessions) rows.push({ kind: "session", item: s });
+  }
+  if (messages.length) {
+    rows.push({ kind: "header", label: "Messages" });
+    for (const h of messages) rows.push({ kind: "message", item: h });
+  }
+  return rows;
+}
+
+export function emptyStateRows(recentSearches, recents, { searchLimit = 5 } = {}) {
+  const rows = [];
+  const qs = (recentSearches || []).slice(0, searchLimit);
+  if (qs.length) {
+    rows.push({ kind: "header", label: "Recent searches", action: "clear-searches" });
+    for (const q of qs) rows.push({ kind: "recent-search", query: q });
+  }
+  if ((recents || []).length) {
+    rows.push({ kind: "header", label: "Recent" });
+    for (const s of recents) rows.push({ kind: "session", item: s });
+  }
+  return rows;
+}
+
+export const isSelectableRow = (r) => Boolean(r) && r.kind !== "header";
+
+export function firstSelectable(rows) {
+  const i = (rows || []).findIndex(isSelectableRow);
+  return i < 0 ? -1 : i;
+}
+
+// Move selection by delta skipping headers (wraps).
+export function moveSelectable(rows, idx, delta) {
+  const n = rows?.length || 0;
+  if (!n || !rows.some(isSelectableRow)) return -1;
+  let i = idx < 0 ? (delta > 0 ? -1 : 0) : idx;
+  for (let step = 0; step < n; step++) {
+    i = (i + (delta > 0 ? 1 : -1) + n) % n;
+    if (isSelectableRow(rows[i])) return i;
+  }
+  return idx;
+}
+
+// Session row → resumable session shape (preserves resumeArgv inputs for message hits too).
+export function rowSession(row) {
+  if (!row) return null;
+  if (row.kind === "session") return row.item;
+  if (row.kind === "message") {
+    const h = row.item;
+    return { key: h.sessionKey, id: h.sessionId, agent: h.agent, file: h.file, cwd: h.cwd, title: h.sessionTitle, matchedMsgIdx: h.msgIdx };
+  }
+  return null;
+}
+
+export const EMPTY_SESSION_FILTERS = Object.freeze({ agent: null, project: null, cwd: null, days: null, branch: null });
+
+export function hasActiveFilters(f) {
+  return Boolean(f && (f.agent || f.project || f.cwd || f.days || f.branch));
+}
+
+// Toggle one filter dimension; selecting the active value clears it.
+export function nextFilterState(filters, kind, value) {
+  const cur = { ...EMPTY_SESSION_FILTERS, ...(filters || {}) };
+  if (kind === "clear") return { ...EMPTY_SESSION_FILTERS };
+  if (!(kind in cur)) return cur;
+  if (value === null || value === undefined || cur[kind] === value) cur[kind] = null;
+  else cur[kind] = value;
+  if (kind === "project" && cur.project) cur.cwd = null;
+  if (kind === "cwd" && cur.cwd) cur.project = null;
+  return cur;
+}
+
+// Escape ladder: preview -> results, filters -> results, query -> clear, else exit.
+export function sessionBackAction({ viewMode = "results", query = "" } = {}) {
+  if (viewMode === "preview" || viewMode === "filters") return "results";
+  if (String(query).length > 0) return "clear-query";
+  return "exit";
+}
+
+export function pushRecentSearch(list, query, max = 8) {
+  const q = String(query ?? "").replace(/\s+/g, " ").trim();
+  const prev = Array.isArray(list) ? list.filter((x) => typeof x === "string" && x.trim()) : [];
+  if (q.length < 2) return prev.slice(0, max);
+  return [q, ...prev.filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, max);
+}
+
+export const UPDATED_WINDOWS = [
+  { days: 1, key: "today", label: "Today", chip: "Today" },
+  { days: 3, key: "3d", label: "Last 3 days", chip: "Last 3d" },
+  { days: 7, key: "7d", label: "Last 7 days", chip: "Last 7d" },
+  { days: 30, key: "30d", label: "Last 30 days", chip: "Last 30d" },
+];
+
+const PALETTE_AGENT_ORDER = ["pi", "claude", "codex", "agy", "cursor", "opencode"];
+
+// Two-column filter palette rows: col 0 = Updated + Agent, col 1 = Project.
+export function filterPaletteColumns(facets, filters, { projectLimit = 12 } = {}) {
+  const f = { ...EMPTY_SESSION_FILTERS, ...(filters || {}) };
+  const left = [{ kind: "header", label: "Updated" }];
+  for (const w of UPDATED_WINDOWS) {
+    left.push({ kind: "days", value: w.days, label: w.label, count: Number(facets?.windows?.[w.key]) || 0, active: f.days === w.days });
+  }
+  left.push({ kind: "header", label: "Agent" });
+  const agentCounts = new Map((facets?.agents || []).map((a) => [a.id, Number(a.count) || 0]));
+  for (const id of PALETTE_AGENT_ORDER) {
+    left.push({ kind: "agent", value: id, label: AGENTS[id]?.label || id, count: agentCounts.get(id) || 0, active: f.agent === id });
+  }
+  const right = [{ kind: "header", label: "Project" }];
+  const projects = (facets?.projects || []).slice(0, projectLimit);
+  if (f.project && !projects.some((p) => p.project === f.project)) projects.unshift({ project: f.project, count: 0 });
+  for (const p of projects) {
+    right.push({ kind: "project", value: p.project, label: p.project, cwd: p.cwd || "", count: Number(p.count) || 0, active: f.project === p.project });
+  }
+  return [left, right];
+}
+
+export function filterChipLabels(filters) {
+  const f = { ...EMPTY_SESSION_FILTERS, ...(filters || {}) };
+  const win = UPDATED_WINDOWS.find((w) => w.days === f.days);
+  return {
+    agent: f.agent ? AGENTS[f.agent]?.label || f.agent : "All agents",
+    project: f.cwd ? baseName(f.cwd) || f.cwd : f.project || "All projects",
+    days: win ? win.chip : f.days ? `Last ${f.days}d` : "Any time",
+  };
+}
+
+// Daemon params (camelCase) from UI state.
+export function searchParamsFromUi({ query, sort = "best", filters = {}, limit = 12, messageLimit = 20 } = {}) {
+  const p = { query: String(query ?? ""), sort, group: true, limit, messageLimit, subagents: "demote" };
+  if (filters.agent) p.agent = filters.agent;
+  if (filters.project) p.project = filters.project;
+  if (filters.cwd) p.cwd = filters.cwd;
+  if (filters.days) p.days = filters.days;
+  if (filters.branch) p.branch = filters.branch;
+  return p;
+}
+
+// camelCase params -> CLI argv flags (arrays repeat, booleans true -> bare flag).
+export function paramsToCliArgs(params) {
+  const out = [];
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v === undefined || v === null || v === false || v === "") continue;
+    const flag = "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+    if (Array.isArray(v)) { for (const x of v) out.push(flag, String(x)); }
+    else if (v === true) out.push(flag);
+    else out.push(flag, String(v));
+  }
+  return out;
+}
+
+function escapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Mark query term occurrences in text with «», centered and clamped to max chars.
+// Non-exact terms match as word prefixes; `substring` matches anywhere (trigram/LIKE modes).
+export function highlightTerms(text, terms, { max = 240, substring = false } = {}) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  const words = (terms || []).map((t) => String(t?.text ?? t ?? "").trim()).filter(Boolean);
+  if (!flat || !words.length) return { ...clampMarkedSnippet(flat.slice(0, max * 2), max), hit: false };
+  const alts = words
+    .sort((a, b) => b.length - a.length)
+    .map((w) => w.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(escapeRe).join("[^\\p{L}\\p{N}]+"))
+    .filter(Boolean);
+  if (!alts.length) return { ...clampMarkedSnippet(flat.slice(0, max * 2), max), hit: false };
+  const body = `(?:${alts.join("|")})`;
+  const re = substring
+    ? new RegExp(body, "giu")
+    : new RegExp(`(?<![\\p{L}\\p{N}])${body}[\\p{L}\\p{N}_]*`, "giu");
+  let out = "", last = 0, hit = false, m;
+  while ((m = re.exec(flat)) !== null) {
+    if (!m[0]) { re.lastIndex++; continue; }
+    hit = true;
+    out += flat.slice(last, m.index) + "«" + m[0] + "»";
+    last = m.index + m[0].length;
+  }
+  out += flat.slice(last);
+  return { ...clampMarkedSnippet(out, max), hit };
+}

@@ -2,6 +2,7 @@
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, ScrollHandle, TextView } from "gpui-base";
+import net from "net";
 import {
   theme,
   settings,
@@ -12,9 +13,11 @@ import {
   terminals,
   exec,
   hc,
+  home,
   appHome,
   checking,
   readTextFile,
+  writeTextFile,
   run,
   notify,
   closeOverlay,
@@ -23,6 +26,7 @@ import {
 } from "herdr";
 import {
   AGENTS,
+  EMPTY_SESSION_FILTERS,
   SKILL_SORTS,
   adapterFor,
   baseName,
@@ -31,12 +35,24 @@ import {
   buildHomeSections,
   buildSequentialSendExec,
   cycleThinking,
+  emptyStateRows,
+  filterChipLabels,
+  filterPaletteColumns,
+  firstSelectable,
+  hasActiveFilters,
   modelDisplayRows,
   modelSwitchCommands,
+  moveSelectable,
+  nextFilterState,
+  paramsToCliArgs,
+  pushRecentSearch,
+  rowSession,
+  searchParamsFromUi,
+  sessionBackAction,
+  sessionResultRows,
   THINKING_SHORTCUTS,
   categoriesForSkills,
   detectAgent,
-  filterSessions,
   filterSkills,
   flattenSections,
   formatRelativeAge,
@@ -48,7 +64,6 @@ import {
   parseTerminalAddress,
   resolveTerminalDimensions,
   resumeArgv,
-  sameCwd,
   splitHighlightSegments,
   splitMarkdownBlocks,
 } from "./model.js";
@@ -56,25 +71,51 @@ import {
 const MOD = "mods/pilot";
 const SKILL_STATS_DOCS_URL = "https://github.com/iurysza/herdr-pilot/blob/main/ai-artifacts/architecture.md#skills-and-usage-stats";
 const SKILL_ROW_H = 34;
-const SESSION_ROW_H = 46;
-const SKILL_LIST_H = 340;
-const DETAIL_VIEW_H = 424;
+const SKILL_LIST_H = 376;
+const SESSION_BODY_H = 384;
+const DETAIL_VIEW_H = 460;
 const CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 8000;
+const SESSION_DAEMON_VERSION = 2;
 
-// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+E / Ctrl+S / Ctrl+U / Esc work while the search box is focused.
+const PROJECT_BADGE_COLORS = ["#6366f1", "#10b981", "#f59e0b", "#ec4899", "#06b6d4", "#8b5cf6", "#f97316", "#14b8a6"];
+function projectBadgeColor(name) {
+  let h = 0;
+  const s = String(name || "");
+  for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+  return PROJECT_BADGE_COLORS[h % PROJECT_BADGE_COLORS.length];
+}
+
+function decodeUtf8(bytes) {
+  if (typeof bytes === "string") return bytes;
+  try { return new TextDecoder().decode(bytes); } catch {
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
+  }
+}
+
+// Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+E / Ctrl+S / Ctrl+P / Ctrl+U / Cmd+Shift+Backspace / Cmd+Enter / Esc work while focused.
 const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch > Input" },
   { keystroke: "ctrl-e", action: "pilot_skill_edit", context: "PilotSearch > Input" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch > Input" },
+  { keystroke: "ctrl-p", action: "pilot_session_preview", context: "PilotSearch > Input" },
   { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch > Input" },
+  { keystroke: "cmd-shift-backspace", action: "pilot_clear_filters", context: "PilotSearch > Input" },
+  { keystroke: "cmd-enter", action: "pilot_resume_split", context: "PilotSearch > Input" },
+  { keystroke: "shift-enter", action: "pilot_resume_split", context: "PilotSearch > Input" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch > Input" },
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch" },
   { keystroke: "shift-tab", action: "pilot_tab_prev", context: "PilotSearch" },
   { keystroke: "ctrl-e", action: "pilot_skill_edit", context: "PilotSearch" },
   { keystroke: "ctrl-s", action: "pilot_sort_next", context: "PilotSearch" },
+  { keystroke: "ctrl-p", action: "pilot_session_preview", context: "PilotSearch" },
   { keystroke: "ctrl-u", action: "pilot_toggle_user_only", context: "PilotSearch" },
+  { keystroke: "cmd-shift-backspace", action: "pilot_clear_filters", context: "PilotSearch" },
+  { keystroke: "cmd-enter", action: "pilot_resume_split", context: "PilotSearch" },
+  { keystroke: "shift-enter", action: "pilot_resume_split", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotDetail" },
 ];
@@ -211,12 +252,32 @@ export default class Pilot extends View {
     this.indexingSessions = false;
     this.sessionError = null;
     this.sessionQuery = "";
-    this.sessionScope = "folder"; // "folder" | "harness" | "all"
-    this.sessionSearchResults = null; // null when showing recents; array when FTS results active
+    this.sessionViewMode = "results"; // "results" | "filters" | "preview"
+    this.sessionSort = "best"; // "best" | "newest"
+    this.sessionFilters = { ...EMPTY_SESSION_FILTERS };
+    this.recentSearches = [];
+    this.recentSearchesLoaded = false;
+    this.sessionFacets = null;
+    this.filterCol = 0; // 0 = Updated + Agent, 1 = Project
+    this.filterIdx = 1;
+    this.sessionSearchResults = null; // null when empty query; { sessions, messages } when active
+    this.sessionSearchMeta = null;
     this.sessionSearchSeq = 0;
     this.sessionSearchTimer = null;
     this.sessionIndex = 0;
     this.sessionScrollTop = 0;
+    this.sessionPreview = null;
+    this.sessionPreviewLoading = false;
+    this.sessionPreviewScroll = ScrollHandle.new();
+    this.sessionPreviewCursor = 0;
+    this.sessionPreviewTarget = null;
+    this.closed = false;
+    this.daemonSock = null;
+    this.daemonToken = "";
+    this.daemonConnecting = null;
+    this.daemonPending = new Map();
+    this.daemonReqId = 0;
+    this.daemonFailures = 0;
     this.handoffPlacement = "split"; // "split" | "tab"
     this.handoffTarget = "pi";
     this.handoffBusy = false;
@@ -226,6 +287,9 @@ export default class Pilot extends View {
     this.lastTabAt = 0;
     this.lastEditAt = 0;
     this.lastSortAt = 0;
+    this.lastPreviewAt = 0;
+    this.lastClearAt = 0;
+    this.lastSplitAt = 0;
     this.lastUserFilterAt = 0;
 
     // Capture the focused terminal target once when the popup opens.
@@ -269,16 +333,17 @@ export default class Pilot extends View {
       this.pickCurrentSkill("detail", cx);
     });
 
-    this.sessionInput = InputState.new({ placeholder: "Search chats & transcripts…" });
+    this.sessionInput = InputState.new({ placeholder: "Search chats, messages, or agent:pi days:7…" });
     this.sessionInput.on("change", (_e, cx) => {
       this.sessionQuery = this.sessionInput.value();
+      if (this.sessionViewMode === "preview") this.sessionViewMode = "results";
       this.sessionIndex = 0;
       this.sessionScrollTop = 0;
       this.scheduleSessionSearch(cx);
       cx.notify();
     });
     this.sessionInput.on("submit", (_e, cx) => {
-      this.resumeCurrentSession("tab", cx);
+      this.activateCurrentSessionRow("tab", cx);
     });
 
     this.handoffInput = InputState.new({ placeholder: "Goal for the next session (optional)…" });
@@ -462,7 +527,175 @@ export default class Pilot extends View {
   }
 
   close() {
+    this.closed = true;
+    this.closeDaemonSocket();
     closeOverlay(props().overlay);
+  }
+
+  closeDaemonSocket() {
+    const sock = this.daemonSock;
+    this.daemonSock = null;
+    this.daemonToken = "";
+    if (sock) {
+      try { sock.close(); } catch { /* ignore */ }
+    }
+    for (const [, p] of this.daemonPending) {
+      p.timer?.cancel?.();
+      p.reject(new Error("Daemon socket closed"));
+    }
+    this.daemonPending.clear();
+  }
+
+  async ensureSessionDaemon(cx) {
+    if (this.daemonSock) return true;
+    if (this.daemonConnecting) return this.daemonConnecting;
+    this.daemonConnecting = (async () => {
+      const connectWith = async (port, token) => {
+        const sock = await net.connect("127.0.0.1", port);
+        if (this.closed) {
+          try { sock.close(); } catch { /* ignore */ }
+          return false;
+        }
+        this.daemonSock = sock;
+        this.daemonToken = token;
+        cx.spawn(async () => this.daemonReadLoop(sock));
+        return true;
+      };
+      try {
+        // Fast path (~2 ms): read daemon.json + daemon.token and connect directly.
+        try {
+          const cacheDir = `${home()}/.cache/pilot`;
+          const [rawSt, rawTok] = await Promise.all([
+            readTextFile(`${cacheDir}/daemon.json`).catch(() => null),
+            readTextFile(`${cacheDir}/daemon.token`).catch(() => null),
+          ]);
+          const st = rawSt ? JSON.parse(rawSt) : null;
+          const tok = (rawTok || "").trim();
+          if (st?.port && st?.version === SESSION_DAEMON_VERSION && tok && await connectWith(st.port, tok)) {
+            return true;
+          }
+        } catch { /* fall through to cold start */ }
+
+        // Cold path: start detached warm daemon once.
+        const script = `${this.scriptsDir()}/session-index.mjs`;
+        const r = await exec("node", [script, "serve", "--detach"], { timeout: 6000 });
+        if (this.closed || r.code !== 0 || !r.stdout.trim()) return false;
+        const info = JSON.parse(r.stdout.trim());
+        if (!info?.ok || !info.port) return false;
+        const tok = info.token || (await readTextFile(`${home()}/.cache/pilot/daemon.token`).catch(() => ""))?.trim();
+        if (!tok) return false;
+        return await connectWith(info.port, tok);
+      } catch {
+        return false;
+      } finally {
+        this.daemonConnecting = null;
+      }
+    })();
+    return this.daemonConnecting;
+  }
+
+  async daemonReadLoop(sock) {
+    let buf = "";
+    try {
+      for (;;) {
+        const chunk = await sock.read(1 << 18).catch(() => null);
+        if (!chunk || this.closed || this.daemonSock !== sock) return;
+        buf += decodeUtf8(chunk);
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          const entry = this.daemonPending.get(msg.id);
+          if (entry) {
+            this.daemonPending.delete(msg.id);
+            entry.timer?.cancel?.();
+            entry.resolve(msg);
+          }
+        }
+      }
+    } finally {
+      if (this.daemonSock === sock) {
+        this.closeDaemonSocket();
+      }
+    }
+  }
+
+  async cliFallbackRequest(op, params) {
+    const script = `${this.scriptsDir()}/session-index.mjs`;
+    const argv = [script, op, ...paramsToCliArgs(params), "--direct", "--no-daemon"];
+    const r = await exec("node", argv, { timeout: 8000 });
+    if (r.code !== 0 || !r.stdout.trim()) {
+      throw new Error((r.stderr || r.stdout || `session-index ${op} failed`).trim());
+    }
+    return JSON.parse(r.stdout);
+  }
+
+  async daemonRequest(op, params, cx, timeoutMs = 4000) {
+    if (this.daemonFailures < 2) {
+      try {
+        const connected = await this.ensureSessionDaemon(cx);
+        if (connected && this.daemonSock) {
+          const id = ++this.daemonReqId;
+          const sock = this.daemonSock;
+          const token = this.daemonToken;
+          const res = await new Promise((resolve, reject) => {
+            const timer = cx.timer.after(timeoutMs, () => {
+              this.daemonPending.delete(id);
+              reject(new Error("Daemon request timed out"));
+            });
+            this.daemonPending.set(id, { resolve, reject, timer });
+            sock.write(JSON.stringify({ id, token, op, params }) + "\n").catch((err) => {
+              this.daemonPending.delete(id);
+              timer?.cancel?.();
+              reject(err);
+            });
+          });
+          this.daemonFailures = 0;
+          return res;
+        }
+      } catch {
+        this.daemonFailures++;
+        this.closeDaemonSocket();
+      }
+    }
+    return this.cliFallbackRequest(op, params);
+  }
+
+  recentSearchesPath() {
+    return `${appHome()}/data/pilot/recent-searches.json`;
+  }
+
+  loadRecentSearches(cx) {
+    if (this.recentSearchesLoaded || checking()) return;
+    this.recentSearchesLoaded = true;
+    cx.spawn(async (cx) => {
+      try {
+        const raw = await readTextFile(this.recentSearchesPath());
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            this.recentSearches = parsed.filter((x) => typeof x === "string" && x.trim()).slice(0, 8);
+            cx.notify();
+          }
+        }
+      } catch { /* ignore */ }
+    });
+  }
+
+  persistRecentSearches(nextList, cx) {
+    this.recentSearches = nextList;
+    if (checking()) return;
+    const p = this.recentSearchesPath();
+    const body = JSON.stringify(nextList, null, 2) + "\n";
+    cx.spawn(async () => {
+      try {
+        const prev = await readTextFile(p).catch(() => null);
+        await writeTextFile(p, body, prev);
+      } catch { /* best effort */ }
+    });
   }
 
   currentMenuRows() {
@@ -530,71 +763,119 @@ export default class Pilot extends View {
 
   enterSessions(cx, initialScope = "folder") {
     this.mode = "sessions";
+    this.sessionViewMode = "results";
+    this.sessionSort = "best";
     this.sessionQuery = "";
     this.sessionSearchResults = null;
+    this.sessionSearchMeta = null;
+    this.sessionPreview = null;
+    this.sessionPreviewTarget = null;
     this.searchingSessions = false;
-    this.sessionIndex = 0;
     this.sessionScrollTop = 0;
-    const available = this.sessionScopes().map((s) => s.id);
-    this.sessionScope = available.includes(initialScope) ? initialScope : available[0];
+    this.filterCol = 0;
+    this.filterIdx = 1;
+
+    if (initialScope === "folder" && this.target.cwd) {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS, cwd: this.target.cwd };
+    } else if (initialScope === "harness" && this.target.agent !== "shell") {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS, agent: this.target.agent };
+    } else {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS };
+    }
+
     this.sessionInput.set_value("");
     this.sessionInput.focus();
-    this.fetchRecentSessions(cx, initialScope === "folder");
+    this.loadRecentSearches(cx);
+    this.fetchRecentSessions(cx, initialScope === "folder" && Boolean(this.target.cwd));
+    this.fetchSessionFacets(cx);
+  }
+
+  sessionListParams() {
+    const f = this.sessionFilters;
+    return {
+      agent: f.agent || "all",
+      ...(f.project ? { project: f.project } : {}),
+      ...(f.cwd ? { cwd: f.cwd } : {}),
+      ...(f.days ? { days: f.days } : {}),
+      ...(f.branch ? { branch: f.branch } : {}),
+      limit: 50,
+      subagents: "exclude",
+    };
   }
 
   fetchRecentSessions(cx, allowAutoFallback = false) {
-    const fetchAgent = this.sessionScope === "all" ? "all" : this.target.agent;
-    const fetchCwd = this.sessionScope === "folder" ? this.target.cwd : "";
-    const key = `${fetchAgent}:${fetchCwd}`;
+    const params = this.sessionListParams();
+    const key = JSON.stringify(params);
     const hit = sessionCache().get(key);
     if (hit && Date.now() - hit.at < SESSION_CACHE_TTL_MS) {
       this.sessions = hit.sessions;
       this.loadingSessions = false;
       this.sessionError = null;
-      if (allowAutoFallback && this.sessionScope === "folder" && this.sessions.length === 0) {
-        this.sessionScope = this.target.agent !== "shell" ? "harness" : "all";
+      if (allowAutoFallback && this.sessionFilters.cwd && this.sessions.length === 0) {
+        this.sessionFilters = { ...EMPTY_SESSION_FILTERS };
         this.fetchRecentSessions(cx, false);
         return;
       }
+      this.sessionIndex = firstSelectable(this.currentSessionRows());
       cx.notify();
       return;
     }
 
     this.loadingSessions = true;
     this.sessionError = null;
+    const seq = ++this.sessionSearchSeq;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const script = `${this.scriptsDir()}/session-index.mjs`;
-        const args = [script, "list", "--agent", fetchAgent, "--limit", "50"];
-        if (fetchCwd) args.push("--cwd", fetchCwd);
-        const r = await exec("node", args, { timeout: 8000 });
-        if (r.code === 0 && r.stdout.trim()) {
-          const data = JSON.parse(r.stdout);
-          if (data.ok && Array.isArray(data.sessions)) {
-            this.sessions = data.sessions;
-            this.indexingSessions = Boolean(data.indexing);
-            this.sessionError = null;
-            sessionCache().set(key, { at: Date.now(), sessions: data.sessions });
-            if (allowAutoFallback && this.sessionScope === "folder" && data.sessions.length === 0) {
-              this.sessionScope = this.target.agent !== "shell" ? "harness" : "all";
-              this.loadingSessions = false;
-              this.fetchRecentSessions(cx, false);
-              return;
-            }
-          } else {
-            this.sessionError = data.error || "Could not load sessions";
+        const data = await this.daemonRequest("list", params, cx, 6000);
+        if (seq !== this.sessionSearchSeq) return;
+        if (data?.ok && Array.isArray(data.sessions)) {
+          this.sessions = data.sessions;
+          this.indexingSessions = Boolean(data.indexing);
+          this.sessionError = null;
+          sessionCache().set(key, { at: Date.now(), sessions: data.sessions });
+          if (allowAutoFallback && this.sessionFilters.cwd && data.sessions.length === 0) {
+            this.sessionFilters = { ...EMPTY_SESSION_FILTERS };
+            this.loadingSessions = false;
+            this.fetchRecentSessions(cx, false);
+            return;
           }
+          this.sessionIndex = firstSelectable(this.currentSessionRows());
         } else {
-          this.sessionError = (r.stderr || "Session index failed").trim();
+          this.sessionError = data?.error || "Could not load sessions";
         }
       } catch (err) {
-        this.sessionError = String(err);
+        if (seq === this.sessionSearchSeq) this.sessionError = String(err);
       } finally {
-        this.loadingSessions = false;
-        cx.notify();
+        if (seq === this.sessionSearchSeq) {
+          this.loadingSessions = false;
+          cx.notify();
+        }
       }
+    });
+  }
+
+  fetchSessionFacets(cx) {
+    if (checking()) return;
+    const f = this.sessionFilters;
+    const params = {
+      ...(this.sessionQuery.trim().length >= 2 ? { query: this.sessionQuery.trim() } : {}),
+      agent: f.agent || "all",
+      ...(f.project ? { project: f.project } : {}),
+      ...(f.cwd ? { cwd: f.cwd } : {}),
+      ...(f.days ? { days: f.days } : {}),
+      ...(f.branch ? { branch: f.branch } : {}),
+    };
+    cx.spawn(async (cx) => {
+      try {
+        const data = await this.daemonRequest("facets", params, cx, 4000);
+        if (data?.ok) {
+          this.sessionFacets = data;
+          this.indexingSessions = Boolean(data.indexing);
+          cx.notify();
+        }
+      } catch { /* non-fatal */ }
     });
   }
 
@@ -605,29 +886,37 @@ export default class Pilot extends View {
     if (q.length < 2) {
       this.sessionSearchSeq++;
       this.sessionSearchResults = null;
+      this.sessionSearchMeta = null;
       this.searchingSessions = false;
+      this.sessionIndex = firstSelectable(this.currentSessionRows());
       return;
     }
     this.searchingSessions = true;
     const seq = ++this.sessionSearchSeq;
-    const scope = this.sessionScope;
-    const agent = scope === "all" ? "all" : this.target.agent;
-    const cwd = scope === "folder" ? this.target.cwd : "";
+    const params = searchParamsFromUi({
+      query: q,
+      sort: this.sessionSort,
+      filters: this.sessionFilters,
+      limit: 12,
+      messageLimit: 20,
+    });
 
-    this.sessionSearchTimer = cx.timer.after(120, async (cx) => {
+    this.sessionSearchTimer = cx.timer.after(35, async (cx) => {
       try {
-        const script = `${this.scriptsDir()}/session-index.mjs`;
-        const args = [script, "search", "--query", q, "--agent", agent, "--limit", "40"];
-        if (cwd) args.push("--cwd", cwd);
-        const r = await exec("node", args, { timeout: 8000 });
+        const data = await this.daemonRequest("search", params, cx, 6000);
         if (seq !== this.sessionSearchSeq) return;
-        if (r.code === 0 && r.stdout.trim()) {
-          const data = JSON.parse(r.stdout);
-          if (data.ok && Array.isArray(data.sessions)) {
-            this.sessionSearchResults = data.sessions;
-            this.indexingSessions = Boolean(data.indexing);
-            this.sessionError = null;
-          }
+        if (data?.ok && Array.isArray(data.sessions)) {
+          this.sessionSearchResults = {
+            sessions: data.sessions,
+            messages: Array.isArray(data.messages) ? data.messages : [],
+          };
+          this.sessionSearchMeta = data;
+          this.indexingSessions = Boolean(data.indexing);
+          this.sessionError = null;
+          this.sessionIndex = firstSelectable(this.currentSessionRows());
+          this.sessionScrollTop = 0;
+        } else {
+          this.sessionError = data?.error || "Search failed";
         }
       } catch (err) {
         if (seq === this.sessionSearchSeq) this.sessionError = String(err);
@@ -636,6 +925,66 @@ export default class Pilot extends View {
           this.searchingSessions = false;
           cx.notify();
         }
+      }
+    });
+  }
+
+  refreshSessionsAfterFilterChange(cx) {
+    this.sessionScrollTop = 0;
+    this.sessionSearchResults = null;
+    if (this.sessionQuery.trim().length >= 2) {
+      this.scheduleSessionSearch(cx);
+    } else {
+      this.fetchRecentSessions(cx, false);
+    }
+    this.fetchSessionFacets(cx);
+    cx.notify();
+  }
+
+  openSessionPreview(cx, explicitSession = null) {
+    const now = Date.now();
+    if (!explicitSession && now - this.lastPreviewAt < 50) return;
+    this.lastPreviewAt = now;
+    if (this.sessionViewMode === "preview" && !explicitSession) {
+      this.sessionViewMode = "results";
+      this.sessionInput.focus();
+      cx.notify();
+      return;
+    }
+    const target = explicitSession || this.selectedSession();
+    if (!target) return;
+    const ref = target.key || target.file || target.id;
+    if (!ref) return;
+    this.sessionViewMode = "preview";
+    this.sessionPreviewTarget = target;
+    this.sessionPreview = null;
+    this.sessionPreviewLoading = true;
+    this.sessionPreviewCursor = 0;
+    cx.notify();
+
+    const params = target.matchedMsgIdx != null
+      ? { session: ref, around: target.matchedMsgIdx, window: 3, maxTurnChars: 2000, maxChars: 12000 }
+      : { session: ref, tail: 8, maxTurnChars: 2000, maxChars: 12000 };
+
+    cx.spawn(async (cx) => {
+      try {
+        const data = await this.daemonRequest("read", params, cx, 5000);
+        if (this.sessionViewMode !== "preview") return;
+        if (data?.ok) {
+          this.sessionPreview = data;
+          const anchorPos = (data.messages || []).findIndex((m) => m.isAnchor);
+          this.sessionPreviewCursor = anchorPos >= 0 ? anchorPos : Math.max(0, (data.messages || []).length - 1);
+          this.sessionPreviewScroll.scroll_to_item(this.sessionPreviewCursor);
+        } else {
+          this.sessionPreview = { ok: false, error: data?.error || "Preview unavailable", session: target, messages: [] };
+        }
+      } catch (err) {
+        if (this.sessionViewMode === "preview") {
+          this.sessionPreview = { ok: false, error: String(err), session: target, messages: [] };
+        }
+      } finally {
+        this.sessionPreviewLoading = false;
+        cx.notify();
       }
     });
   }
@@ -735,7 +1084,30 @@ export default class Pilot extends View {
       cx.notify();
       return;
     }
-    if (this.mode === "picker" || this.mode === "sessions" || this.mode === "handoff" || this.mode === "models") {
+    if (this.mode === "sessions") {
+      const act = sessionBackAction({ viewMode: this.sessionViewMode, query: this.sessionQuery });
+      if (act === "results") {
+        this.sessionViewMode = "results";
+        this.sessionInput.focus();
+        cx.notify();
+        return;
+      }
+      if (act === "clear-query") {
+        this.sessionQuery = "";
+        this.sessionInput.set_value("");
+        this.sessionSearchResults = null;
+        this.sessionSearchMeta = null;
+        this.searchingSessions = false;
+        this.sessionIndex = firstSelectable(this.currentSessionRows());
+        this.sessionScrollTop = 0;
+        this.sessionInput.focus();
+        cx.notify();
+        return;
+      }
+      this.leavePicker(cx);
+      return;
+    }
+    if (this.mode === "picker" || this.mode === "handoff" || this.mode === "models") {
       this.leavePicker(cx);
       return;
     }
@@ -759,7 +1131,11 @@ export default class Pilot extends View {
       return;
     }
     if (this.mode === "sessions") {
-      this.toggleSessionScope(cx, delta);
+      if (delta < 0) {
+        this.cycleSessionPreset(cx);
+      } else {
+        this.toggleSessionFiltersMode(cx);
+      }
       this.sessionInput.focus();
       return;
     }
@@ -1509,59 +1885,223 @@ export default class Pilot extends View {
     }
   }
 
-  filteredSessions() {
-    if (this.sessionQuery.trim().length >= 2 && Array.isArray(this.sessionSearchResults)) {
-      return this.sessionSearchResults;
+  currentSessionRows() {
+    if (this.sessionQuery.trim().length >= 2) {
+      return sessionResultRows(this.sessionSearchResults, { sessionLimit: 3, messageLimit: 20 });
     }
-    return filterSessions(this.sessions, this.sessionQuery, this.sessionScope, this.target.cwd, this.target.agent);
+    return emptyStateRows(this.recentSearches, this.sessions, { searchLimit: 5 });
   }
 
-  ensureSessionVisible(index, count) {
-    const maxTop = Math.max(0, count * SESSION_ROW_H - SKILL_LIST_H);
+  selectedSession() {
+    if (this.sessionViewMode === "preview" && this.sessionPreviewTarget) {
+      return this.sessionPreviewTarget;
+    }
+    const rows = this.currentSessionRows();
+    const row = rows[this.sessionIndex];
+    return rowSession(row);
+  }
+
+  sessionRowHeight(row) {
+    if (!row) return 46;
+    if (row.kind === "header") return 26;
+    if (row.kind === "recent-search") return 32;
+    if (row.kind === "message") return 64;
+    return 50;
+  }
+
+  sessionRowMetrics(rows) {
+    let y = 0;
+    const offsets = [];
+    for (let i = 0; i < rows.length; i++) {
+      const h = this.sessionRowHeight(rows[i]);
+      offsets.push({ top: y, h });
+      y += h;
+    }
+    return { offsets, totalH: y };
+  }
+
+  ensureSessionVisible(index, rows) {
+    const { offsets, totalH } = this.sessionRowMetrics(rows);
+    const maxTop = Math.max(0, totalH - SESSION_BODY_H);
+    if (index < 0 || index >= offsets.length) {
+      this.sessionScrollTop = Math.max(0, Math.min(this.sessionScrollTop, maxTop));
+      return;
+    }
+    const m = offsets[index];
     let top = Math.max(0, Math.min(this.sessionScrollTop, maxTop));
-    if (index * SESSION_ROW_H < top) top = index * SESSION_ROW_H;
-    else if ((index + 1) * SESSION_ROW_H > top + SKILL_LIST_H) top = (index + 1) * SESSION_ROW_H - SKILL_LIST_H;
+    if (m.top < top) top = Math.max(0, m.top - 26);
+    else if (m.top + m.h > top + SESSION_BODY_H) top = m.top + m.h - SESSION_BODY_H;
     this.sessionScrollTop = Math.max(0, Math.min(top, maxTop));
   }
 
   moveSession(delta, cx) {
-    const list = this.filteredSessions();
-    if (!list.length) return;
-    this.sessionIndex = (this.sessionIndex + delta + list.length) % list.length;
-    this.ensureSessionVisible(this.sessionIndex, list.length);
+    if (this.sessionViewMode === "filters") {
+      this.moveFilterSelection(delta, cx);
+      return;
+    }
+    if (this.sessionViewMode === "preview") {
+      const msgs = this.sessionPreview?.messages || [];
+      if (!msgs.length) return;
+      this.sessionPreviewCursor = Math.max(0, Math.min(msgs.length - 1, this.sessionPreviewCursor + delta));
+      this.sessionPreviewScroll.scroll_to_item(this.sessionPreviewCursor);
+      cx.notify();
+      return;
+    }
+    const rows = this.currentSessionRows();
+    if (!rows.length) return;
+    this.sessionIndex = moveSelectable(rows, this.sessionIndex, delta);
+    this.ensureSessionVisible(this.sessionIndex, rows);
     cx.notify();
   }
 
-  setSessionScope(nextScope, cx) {
-    if (this.sessionScope === nextScope) return;
-    this.sessionScope = nextScope;
-    this.sessionIndex = 0;
-    this.sessionScrollTop = 0;
-    this.sessionSearchResults = null;
+  toggleSessionFiltersMode(cx, focusSection = null) {
+    if (this.sessionViewMode === "filters" && !focusSection) {
+      this.sessionViewMode = "results";
+      this.sessionInput.focus();
+      cx.notify();
+      return;
+    }
+    this.sessionViewMode = "filters";
+    const cols = filterPaletteColumns(this.sessionFacets, this.sessionFilters);
+    if (focusSection === "project") {
+      this.filterCol = 1;
+      this.filterIdx = firstSelectable(cols[1]);
+    } else if (focusSection === "agent") {
+      this.filterCol = 0;
+      const agentIdx = cols[0].findIndex((r) => r.kind === "agent");
+      this.filterIdx = agentIdx >= 0 ? agentIdx : firstSelectable(cols[0]);
+    } else if (focusSection === "days") {
+      this.filterCol = 0;
+      this.filterIdx = firstSelectable(cols[0]);
+    } else {
+      const curCol = cols[this.filterCol] || cols[0];
+      if (!curCol[this.filterIdx] || curCol[this.filterIdx].kind === "header") {
+        this.filterIdx = firstSelectable(curCol);
+      }
+    }
+    this.fetchSessionFacets(cx);
+    cx.notify();
+  }
+
+  moveFilterSelection(delta, cx) {
+    const cols = filterPaletteColumns(this.sessionFacets, this.sessionFilters);
+    const colRows = cols[this.filterCol] || [];
+    if (!colRows.length) return;
+    this.filterIdx = moveSelectable(colRows, this.filterIdx, delta);
+    cx.notify();
+  }
+
+  switchFilterColumn(nextCol, cx) {
+    const cols = filterPaletteColumns(this.sessionFacets, this.sessionFilters);
+    const targetCol = nextCol === 1 && cols[1].some((r) => r.kind !== "header") ? 1 : 0;
+    if (targetCol === this.filterCol) return;
+    this.filterCol = targetCol;
+    this.filterIdx = firstSelectable(cols[targetCol]);
+    cx.notify();
+  }
+
+  toggleFilterItem(item, cx) {
+    if (!item || item.kind === "header") return;
+    this.sessionFilters = nextFilterState(this.sessionFilters, item.kind, item.value);
+    this.refreshSessionsAfterFilterChange(cx);
+  }
+
+  toggleSessionSort(cx) {
+    const now = Date.now();
+    if (now - this.lastSortAt < 50) return;
+    this.lastSortAt = now;
+    this.sessionSort = this.sessionSort === "best" ? "newest" : "best";
     if (this.sessionQuery.trim().length >= 2) {
       this.scheduleSessionSearch(cx);
-    } else {
-      this.fetchRecentSessions(cx, false);
     }
     cx.notify();
   }
 
-  toggleSessionScope(cx, delta = 1) {
-    const scopes = this.sessionScopes();
-    if (scopes.length <= 1) return;
-    const idx = Math.max(0, scopes.findIndex((s) => s.id === this.sessionScope));
-    const next = scopes[(idx + delta + scopes.length) % scopes.length];
-    this.setSessionScope(next.id, cx);
+  clearSessionFiltersOrQuery(cx) {
+    const now = Date.now();
+    if (now - this.lastClearAt < 50) return;
+    this.lastClearAt = now;
+    if (hasActiveFilters(this.sessionFilters)) {
+      this.sessionFilters = nextFilterState(this.sessionFilters, "clear");
+      this.refreshSessionsAfterFilterChange(cx);
+      return;
+    }
+    if (this.sessionQuery.length > 0) {
+      this.sessionQuery = "";
+      this.sessionInput.set_value("");
+      this.sessionSearchResults = null;
+      this.sessionSearchMeta = null;
+      this.searchingSessions = false;
+      this.sessionIndex = firstSelectable(this.currentSessionRows());
+      this.sessionScrollTop = 0;
+      cx.notify();
+    }
   }
 
-  resumeCurrentSession(place, _cx) {
-    const list = this.filteredSessions();
-    const session = list[this.sessionIndex];
+  cycleSessionPreset(cx) {
+    // Shift+Tab quick-cycles: This folder -> Current harness -> All chats.
+    const f = this.sessionFilters;
+    if (f.cwd && this.target.agent !== "shell") {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS, agent: this.target.agent };
+    } else if (f.cwd || f.agent) {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS };
+    } else if (this.target.cwd) {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS, cwd: this.target.cwd };
+    } else if (this.target.agent !== "shell") {
+      this.sessionFilters = { ...EMPTY_SESSION_FILTERS, agent: this.target.agent };
+    }
+    this.refreshSessionsAfterFilterChange(cx);
+  }
+
+  applyRecentSearch(q, cx) {
+    if (!q) return;
+    this.sessionViewMode = "results";
+    this.sessionQuery = q;
+    this.sessionInput.set_value(q);
+    this.sessionInput.focus();
+    this.sessionIndex = 0;
+    this.sessionScrollTop = 0;
+    this.scheduleSessionSearch(cx);
+    cx.notify();
+  }
+
+  activateCurrentSessionRow(place, cx) {
+    if (this.sessionViewMode === "filters") {
+      const cols = filterPaletteColumns(this.sessionFacets, this.sessionFilters);
+      const item = (cols[this.filterCol] || [])[this.filterIdx];
+      this.toggleFilterItem(item, cx);
+      return;
+    }
+    if (this.sessionViewMode === "preview") {
+      this.resumeCurrentSession(place, cx);
+      return;
+    }
+    const rows = this.currentSessionRows();
+    const row = rows[this.sessionIndex];
+    if (!row) return;
+    if (row.kind === "recent-search") {
+      this.applyRecentSearch(row.query, cx);
+      return;
+    }
+    this.resumeCurrentSession(place, cx);
+  }
+
+  resumeCurrentSession(place, cx) {
+    if (place === "split") {
+      const now = Date.now();
+      if (now - this.lastSplitAt < 50) return;
+      this.lastSplitAt = now;
+    }
+    const session = this.selectedSession();
     if (!session || this.acting) return;
     const argv = resumeArgv(session);
     if (!argv) {
       notify({ title: "Resume session", body: `Cannot resume ${session.agent} session`, level: "warning" });
       return;
+    }
+    if (this.sessionQuery.trim().length >= 2) {
+      const nextRecent = pushRecentSearch(this.recentSearches, this.sessionQuery);
+      this.persistRecentSearches(nextRecent, cx);
     }
     this.acting = true;
     const folder = session.cwd || this.target.cwd || undefined;
@@ -1580,9 +2120,71 @@ export default class Pilot extends View {
       this.goBack(cx);
       return;
     }
+    if (this.sessionViewMode === "filters") {
+      if (e.key === "left" || (e.modifiers.control && e.key === "h")) {
+        cx.stop_propagation();
+        this.switchFilterColumn(0, cx);
+        return;
+      }
+      if (e.key === "right" || (e.modifiers.control && e.key === "l")) {
+        cx.stop_propagation();
+        this.switchFilterColumn(1, cx);
+        return;
+      }
+      if (e.key === "down" || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
+        cx.stop_propagation();
+        this.moveFilterSelection(1, cx);
+        return;
+      }
+      if (e.key === "up" || (e.modifiers.control && e.key === "k")) {
+        cx.stop_propagation();
+        this.moveFilterSelection(-1, cx);
+        return;
+      }
+      if (e.key === "enter") {
+        cx.stop_propagation();
+        this.activateCurrentSessionRow("tab", cx);
+        return;
+      }
+    }
+    if (this.sessionViewMode === "preview") {
+      if (e.key === "left" || (e.modifiers.control && e.key === "h")) {
+        cx.stop_propagation();
+        this.sessionViewMode = "results";
+        this.sessionInput.focus();
+        cx.notify();
+        return;
+      }
+      if (e.key === "down" || e.key === "j" || (e.modifiers.control && e.key === "j")) {
+        cx.stop_propagation();
+        this.moveSession(1, cx);
+        return;
+      }
+      if (e.key === "up" || e.key === "k" || (e.modifiers.control && e.key === "k")) {
+        cx.stop_propagation();
+        this.moveSession(-1, cx);
+        return;
+      }
+      if (e.key === "enter" && (e.modifiers.platform || e.modifiers.shift)) {
+        cx.stop_propagation();
+        this.resumeCurrentSession("split", cx);
+        return;
+      }
+      if (e.key === "enter") {
+        cx.stop_propagation();
+        this.resumeCurrentSession("tab", cx);
+        return;
+      }
+      return;
+    }
     if (e.modifiers.control && e.key === "h" && !this.sessionQuery) {
       cx.stop_propagation();
       this.goBack(cx);
+      return;
+    }
+    if (e.key === "right" && !this.sessionQuery) {
+      cx.stop_propagation();
+      this.openSessionPreview(cx);
       return;
     }
     if (e.key === "down" || (e.modifiers.control && (e.key === "j" || e.key === "n"))) {
@@ -1590,7 +2192,7 @@ export default class Pilot extends View {
       this.moveSession(1, cx);
       return;
     }
-    if (e.key === "up" || (e.modifiers.control && (e.key === "k" || e.key === "p"))) {
+    if (e.key === "up" || (e.modifiers.control && e.key === "k")) {
       cx.stop_propagation();
       this.moveSession(-1, cx);
       return;
@@ -1600,7 +2202,7 @@ export default class Pilot extends View {
       this.stepTab(e.modifiers.shift ? -1 : 1, cx);
       return;
     }
-    if (e.key === "enter" && e.modifiers.shift) {
+    if (e.key === "enter" && (e.modifiers.shift || e.modifiers.platform)) {
       cx.stop_propagation();
       this.resumeCurrentSession("split", cx);
     }
@@ -1615,7 +2217,7 @@ export default class Pilot extends View {
       parts.push("Skills");
       if (this.detailSkill?.name) parts.push(this.detailSkill.name);
     } else if (this.mode === "sessions") {
-      parts.push("Resume");
+      parts.push("Chats");
     } else if (this.mode === "handoff") {
       parts.push("Session", "Handoff");
     } else if (this.mode === "models") {
@@ -2983,8 +3585,138 @@ export default class Pilot extends View {
       );
   }
 
-  renderSessionScopeBar(t) {
-    const scopes = this.sessionScopes();
+  renderInlineHighlights(t, text, { size = 12.5, lineHeight = "18px", color = null, weight = "normal", wrap = false } = {}) {
+    const segs = splitHighlightSegments(text || "");
+    const baseColor = color ?? alpha(t.foreground, "e0");
+    return h_flex()
+      .when(wrap, (el) => el.flex_wrap())
+      .items_center()
+      .min_w(0)
+      .when(!wrap, (el) => el.overflow_hidden())
+      .text_size(size)
+      .line_height(lineHeight)
+      .children(
+        segs.map((seg) =>
+          seg.hit
+            ? div()
+                .px(3)
+                .rounded(3)
+                .bg(alpha(t.accent, "26"))
+                .font_semibold()
+                .text_color(t.accent)
+                .child(seg.text)
+            : div()
+                .when(weight === "semibold", (el) => el.font_semibold())
+                .when(weight === "medium", (el) => el.font_medium())
+                .text_color(baseColor)
+                .child(seg.text),
+        ),
+      );
+  }
+
+  renderHighlightedExcerpt(t, snippet) {
+    return this.renderInlineHighlights(t, snippet, {
+      size: 12,
+      lineHeight: "17px",
+      color: alpha(t.foreground, "cc"),
+      wrap: true,
+    });
+  }
+
+  renderSortToggle(t) {
+    const dimmed = this.sessionQuery.trim().length < 2;
+    const items = [
+      { id: "best", label: "Best match" },
+      { id: "newest", label: "Newest" },
+    ];
+    return h_flex()
+      .p(2)
+      .gap(2)
+      .flex_none()
+      .items_center()
+      .rounded(7)
+      .bg(alpha(t.foreground, "0a"))
+      .when(dimmed, (el) => el.opacity(0.55))
+      .children(
+        items.map((opt) => {
+          const active = this.sessionSort === opt.id;
+          return div()
+            .id(`sess-sort-${opt.id}`)
+            .px(8)
+            .py(3)
+            .rounded(5)
+            .cursor_pointer()
+            .text_size(11)
+            .font_medium()
+            .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
+            .when(!active, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (this.sessionSort !== opt.id) {
+                this.sessionSort = opt.id;
+                if (this.sessionQuery.trim().length >= 2) this.scheduleSessionSearch(cx);
+                cx.notify();
+              }
+              this.sessionInput.focus();
+            })
+            .child(opt.label);
+        }),
+      );
+  }
+
+  renderSessionFilterChips(t) {
+    const labels = filterChipLabels(this.sessionFilters);
+    const f = this.sessionFilters;
+    const hasAny = hasActiveFilters(f);
+    const isQuery = this.sessionQuery.trim().length >= 2;
+    const totalMatched = isQuery
+      ? (this.sessionSearchMeta?.totalSessionsMatched ?? (this.sessionSearchResults?.sessions?.length || 0))
+      : this.sessions.length;
+    const relaxed = isQuery && this.sessionSearchMeta?.relaxedFrom === "and";
+
+    const statusText = this.searchingSessions
+      ? "searching…"
+      : isQuery
+        ? `${totalMatched} match${totalMatched === 1 ? "" : "es"}${this.indexingSessions ? " · indexing…" : ""}`
+        : `${this.sessions.length}${this.indexingSessions ? " · indexing…" : ""}`;
+
+    const chip = (id, label, active, section, clearKind, agentId = null) =>
+      h_flex()
+        .id(`sess-chip-${id}`)
+        .h(22)
+        .px(8)
+        .gap(5)
+        .flex_none()
+        .items_center()
+        .rounded(999)
+        .cursor_pointer()
+        .text_size(11)
+        .font_medium()
+        .when(active, (el) => el.bg(alpha(t.accent, "22")).text_color(t.accent))
+        .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.toggleSessionFiltersMode(cx, section);
+        })
+        .when(Boolean(agentId), (el) => el.child(renderHarnessMark(null, agentId, 12, t.accent)))
+        .child(label)
+        .when(!active, (el) => el.child(div().text_size(10).text_color(t.dim).child("▾")))
+        .when(active, (el) =>
+          el.child(
+            div()
+              .id(`sess-chip-clear-${id}`)
+              .pl(2)
+              .text_size(11.5)
+              .text_color(t.accent)
+              .hover((s) => s.text_color(t.foreground))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.sessionFilters = nextFilterState(this.sessionFilters, clearKind, null);
+                this.refreshSessionsAfterFilterChange(cx);
+              })
+              .child("×"),
+          ),
+        );
 
     return h_flex()
       .h(34)
@@ -2992,127 +3724,367 @@ export default class Pilot extends View {
       .gap(6)
       .flex_none()
       .items_center()
+      .justify_between()
       .border_b(1)
       .border_color(alpha(t.foreground, "0d"))
-      .children(
-        scopes.map((tab) => {
-          const active = tab.id === this.sessionScope;
-          return h_flex()
-            .id(`sess-scope-${tab.id}`)
-            .h(22)
-            .px(8)
-            .gap(4)
-            .flex_none()
-            .items_center()
-            .rounded(999)
-            .cursor_pointer()
-            .text_size(11)
-            .font_medium()
-            .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-            .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .on_click((_e, cx) => {
-              this.setSessionScope(tab.id, cx);
-              this.sessionInput.focus();
-            })
-            .child(tab.label);
-        }),
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .min_w(0)
+          .child(chip("agent", labels.agent, Boolean(f.agent), "agent", "agent", f.agent))
+          .child(chip("project", labels.project, Boolean(f.project || f.cwd), "project", f.cwd ? "cwd" : "project"))
+          .child(chip("days", labels.days, Boolean(f.days), "days", "days"))
+          .when(hasAny, (el) =>
+            el.child(
+              div()
+                .id("sess-chip-clear-all")
+                .h(22)
+                .px(7)
+                .flex()
+                .items_center()
+                .rounded(999)
+                .cursor_pointer()
+                .text_size(11)
+                .text_color(t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.clearSessionFiltersOrQuery(cx);
+                })
+                .child("Clear"),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .flex_none()
+          .items_center()
+          .when(relaxed, (el) =>
+            el.child(
+              div()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .bg(alpha(t.foreground, "0c"))
+                .text_size(10)
+                .text_color(t.dim)
+                .child("OR fallback"),
+            ),
+          )
+          .child(div().text_size(11).text_color(t.dim).child(statusText)),
       );
   }
 
-  renderSessionList(t, list) {
-    if ((this.loadingSessions || this.searchingSessions) && !list.length) {
+  renderSessionResultsList(t) {
+    const rows = this.currentSessionRows();
+    const isQuery = this.sessionQuery.trim().length >= 2;
+
+    if ((this.loadingSessions || this.searchingSessions) && !rows.length) {
       return v_flex()
-        .w(316)
-        .h(SKILL_LIST_H)
-        .flex_none()
-        .p(16)
+        .flex_1()
+        .h(SESSION_BODY_H)
+        .p(20)
         .items_center()
         .justify_center()
+        .text_size(12.5)
         .text_color(t.dim)
         .child(this.searchingSessions ? "Searching transcripts…" : "Loading sessions…");
     }
-    if (this.sessionError && !list.length) {
-      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).text_size(12).text_color(t.blocked).child(this.sessionError);
-    }
-    if (!list.length) {
-      return v_flex().w(316).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("No matching sessions");
+
+    if (this.sessionError && !rows.length) {
+      return v_flex()
+        .flex_1()
+        .h(SESSION_BODY_H)
+        .p(20)
+        .items_center()
+        .justify_center()
+        .text_size(12)
+        .text_color(t.blocked)
+        .child(this.sessionError);
     }
 
-    const total = list.length;
-    const maxTop = Math.max(0, total * SESSION_ROW_H - SKILL_LIST_H);
+    if (!rows.length) {
+      return v_flex()
+        .flex_1()
+        .h(SESSION_BODY_H)
+        .p(24)
+        .gap(8)
+        .items_center()
+        .justify_center()
+        .child(
+          div()
+            .text_size(13)
+            .font_medium()
+            .text_color(t.muted)
+            .child(isQuery ? `No matches for "${this.sessionQuery.trim()}"` : "No recent sessions"),
+        )
+        .child(
+          div()
+            .text_size(11.5)
+            .text_color(t.dim)
+            .child('Try "exact phrase", agent:pi, project:name, days:7, or Tab for filters'),
+        );
+    }
+
+    if (this.sessionIndex < 0 || this.sessionIndex >= rows.length || rows[this.sessionIndex]?.kind === "header") {
+      this.sessionIndex = firstSelectable(rows);
+    }
+
+    const { offsets, totalH } = this.sessionRowMetrics(rows);
+    const maxTop = Math.max(0, totalH - SESSION_BODY_H);
     const top = Math.max(0, Math.min(this.sessionScrollTop, maxTop));
     this.sessionScrollTop = top;
-    const first = Math.floor(top / SESSION_ROW_H);
-    const end = Math.min(total, Math.ceil((top + SKILL_LIST_H) / SESSION_ROW_H));
     const now = Date.now();
-    const rows = [];
+    const rendered = [];
 
-    for (let i = first; i < end; i++) {
-      const s = list[i];
+    for (let i = 0; i < rows.length; i++) {
+      const m = offsets[i];
+      if (m.top + m.h < top - 4 || m.top > top + SESSION_BODY_H + 4) continue;
+      const row = rows[i];
       const active = i === this.sessionIndex;
-      const age = formatRelativeAge(s.updatedAt, now);
-      const snippetPlain = s.snippet ? s.snippet.replace(/[«»]/g, "") : "";
-      const sub = snippetPlain || [baseName(s.cwd), s.meta].filter(Boolean).join(" · ");
 
-      rows.push(
-        v_flex()
-          .id(`sess-row-${s.agent}-${s.id}`)
-          .absolute()
-          .left(6)
-          .right(6)
-          .top(i * SESSION_ROW_H - top)
-          .h(SESSION_ROW_H - 2)
-          .px(8)
-          .py(4)
-          .rounded(6)
-          .justify_center()
-          .cursor_pointer()
-          .when(active, (el) => el.bg(t.selected))
-          .on_hover((over, cx) => {
-            if (over && this.sessionIndex !== i) {
-              this.sessionIndex = i;
-              cx.notify();
-            }
-          })
-          .on_click((_e, cx) => {
-            this.sessionIndex = i;
-            this.resumeCurrentSession("tab", cx);
-          })
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .min_w(0)
-              .child(renderHarnessMark(null, s.agent, 13, active ? t.foreground : t.muted))
-              .child(
+      if (row.kind === "header") {
+        rendered.push(
+          h_flex()
+            .id(`sess-hdr-${i}-${row.label}`)
+            .absolute()
+            .left(14)
+            .right(14)
+            .top(m.top - top)
+            .h(m.h)
+            .items_center()
+            .justify_between()
+            .child(
+              div()
+                .text_size(10.5)
+                .font_semibold()
+                .text_color(t.dim)
+                .child(row.label),
+            )
+            .when(Boolean(row.clearable), (el) =>
+              el.child(
                 div()
-                  .flex_1()
-                  .min_w(0)
-                  .truncate()
-                  .text_size(12.5)
-                  .font_medium()
-                  .text_color(active ? t.foreground : alpha(t.foreground, "e0"))
-                  .child(s.title),
-              )
-              .when(Boolean(age), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(age))),
-          )
-          .child(
-            div()
-              .pl(19)
-              .min_w(0)
-              .truncate()
-              .text_size(11)
-              .text_color(snippetPlain ? alpha(t.foreground, "99") : t.dim)
-              .child(sub || s.id.slice(0, 12)),
-          ),
-      );
+                  .id("sess-clear-recent-searches")
+                  .px(4)
+                  .py(1)
+                  .rounded(4)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .hover((s) => s.text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.persistRecentSearches([], cx);
+                    this.sessionIndex = firstSelectable(this.currentSessionRows());
+                    cx.notify();
+                  })
+                  .child("Clear"),
+              ),
+            ),
+        );
+        continue;
+      }
+
+      if (row.kind === "recent-search") {
+        rendered.push(
+          h_flex()
+            .id(`sess-recent-q-${i}`)
+            .absolute()
+            .left(8)
+            .right(8)
+            .top(m.top - top)
+            .h(m.h - 2)
+            .px(10)
+            .gap(8)
+            .items_center()
+            .rounded(7)
+            .cursor_pointer()
+            .when(active, (el) => el.bg(t.selected))
+            .on_hover((over, cx) => {
+              if (over && this.sessionIndex !== i) {
+                this.sessionIndex = i;
+                cx.notify();
+              }
+            })
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.applyRecentSearch(row.query, cx);
+            })
+            .child(svg(`${MOD}/icons/search.svg`).size(12.5).flex_none().text_color(t.dim))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12.5)
+                .text_color(active ? t.foreground : alpha(t.foreground, "cc"))
+                .child(row.query),
+            ),
+        );
+        continue;
+      }
+
+      if (row.kind === "session") {
+        const s = row.item;
+        const age = formatRelativeAge(s.updatedAt, now);
+        const subParts = isQuery
+          ? [s.project || baseName(s.cwd), s.branch, AGENTS[s.agent]?.label ?? s.agent].filter(Boolean)
+          : [
+              s.project || baseName(s.cwd),
+              s.branch,
+              s.model,
+              s.messageCount ? `${s.messageCount} msgs` : s.meta,
+            ].filter(Boolean);
+        const titleDisplay = isQuery && s.titleSnippet ? s.titleSnippet : s.title;
+
+        rendered.push(
+          v_flex()
+            .id(`sess-item-${i}-${s.agent}-${s.id}`)
+            .absolute()
+            .left(8)
+            .right(8)
+            .top(m.top - top)
+            .h(m.h - 4)
+            .px(10)
+            .py(5)
+            .gap(2)
+            .rounded(8)
+            .justify_center()
+            .cursor_pointer()
+            .when(active, (el) => el.bg(t.selected).border_1().border_color(alpha(t.foreground, "14")))
+            .on_hover((over, cx) => {
+              if (over && this.sessionIndex !== i) {
+                this.sessionIndex = i;
+                cx.notify();
+              }
+            })
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.sessionIndex = i;
+              this.resumeCurrentSession("tab", cx);
+            })
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .min_w(0)
+                .child(renderHarnessMark(null, s.agent, 14, active ? t.foreground : t.muted))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .child(
+                      isQuery && s.titleSnippet
+                        ? this.renderInlineHighlights(t, titleDisplay, {
+                            size: 12.5,
+                            lineHeight: "17px",
+                            color: active ? t.foreground : alpha(t.foreground, "e6"),
+                            weight: "semibold",
+                          })
+                        : div()
+                            .truncate()
+                            .text_size(12.5)
+                            .font_semibold()
+                            .text_color(active ? t.foreground : alpha(t.foreground, "e6"))
+                            .child(s.title),
+                    ),
+                )
+                .when(Boolean(s.isSubagent), (el) =>
+                  el.child(
+                    div()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .flex_none()
+                      .bg(alpha(t.foreground, "0c"))
+                      .text_size(9.5)
+                      .text_color(t.dim)
+                      .child("subagent"),
+                  ),
+                )
+                .when(Boolean(age), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(age))),
+            )
+            .child(
+              div()
+                .pl(22)
+                .min_w(0)
+                .truncate()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(subParts.join(" · ") || s.id.slice(0, 12)),
+            ),
+        );
+        continue;
+      }
+
+      if (row.kind === "message") {
+        const h = row.item;
+        const age = formatRelativeAge(h.ts, now);
+        const agentLabel = AGENTS[h.agent]?.label ?? h.agent;
+        const sub = [h.sessionTitle, agentLabel, h.project || baseName(h.cwd)].filter(Boolean).join(" · ");
+
+        rendered.push(
+          v_flex()
+            .id(`sess-msg-${i}-${h.sessionId}-${h.msgIdx}`)
+            .absolute()
+            .left(8)
+            .right(8)
+            .top(m.top - top)
+            .h(m.h - 4)
+            .px(10)
+            .py(5)
+            .gap(3)
+            .rounded(8)
+            .justify_center()
+            .cursor_pointer()
+            .when(active, (el) => el.bg(t.selected).border_1().border_color(alpha(t.foreground, "14")))
+            .on_hover((over, cx) => {
+              if (over && this.sessionIndex !== i) {
+                this.sessionIndex = i;
+                cx.notify();
+              }
+            })
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.sessionIndex = i;
+              this.resumeCurrentSession("tab", cx);
+            })
+            .child(
+              h_flex()
+                .gap(8)
+                .items_start()
+                .min_w(0)
+                .child(div().pt(2).flex_none().child(renderHarnessMark(null, h.agent, 14, active ? t.foreground : t.muted)))
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .h(34)
+                    .overflow_hidden()
+                    .child(this.renderHighlightedExcerpt(t, h.snippet)),
+                )
+                .when(Boolean(age), (el) => el.child(div().flex_none().pt(1).text_size(11).text_color(t.dim).child(age))),
+            )
+            .child(
+              div()
+                .pl(22)
+                .min_w(0)
+                .truncate()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(sub),
+            ),
+        );
+      }
     }
 
     return div()
-      .id("session-list")
-      .w(316)
-      .h(SKILL_LIST_H)
-      .flex_none()
+      .id("session-results-list")
+      .flex_1()
+      .h(SESSION_BODY_H)
       .relative()
       .overflow_hidden()
       .on_scroll_wheel((e, cx) => {
@@ -3124,148 +4096,367 @@ export default class Pilot extends View {
           cx.notify();
         }
       })
-      .children(rows);
+      .children(rendered);
   }
 
-  renderHighlightedExcerpt(t, snippet) {
-    const segs = splitHighlightSegments(snippet);
-    return h_flex()
-      .flex_wrap()
-      .items_center()
-      .text_size(12)
-      .line_height("18px")
-      .children(
-        segs.map((seg) =>
-          seg.hit
-            ? div()
-                .px(3)
-                .rounded(3)
-                .bg(alpha(t.accent, "24"))
-                .font_semibold()
-                .text_color(t.accent)
-                .child(seg.text)
-            : div().text_color(alpha(t.foreground, "cc")).child(seg.text),
-        ),
-      );
-  }
+  renderSessionFilterPalette(t) {
+    const [leftRows, rightRows] = filterPaletteColumns(this.sessionFacets, this.sessionFilters, { projectLimit: 12 });
+    const hasAny = hasActiveFilters(this.sessionFilters);
 
-  renderSessionDetail(t, session) {
-    if (!session) {
-      return v_flex()
-        .flex_1()
-        .min_w(0)
-        .p(16)
+    const renderColRow = (colIdx, row, rowIdx) => {
+      if (row.kind === "header") {
+        return div()
+          .id(`flt-hdr-${colIdx}-${rowIdx}`)
+          .pt(rowIdx === 0 ? 4 : 10)
+          .pb(4)
+          .px(10)
+          .text_size(10.5)
+          .font_semibold()
+          .text_color(t.dim)
+          .child(row.label);
+      }
+      const selected = this.filterCol === colIdx && this.filterIdx === rowIdx;
+      const letter = String(row.label || "?").slice(0, 1).toUpperCase();
+      const badgeBg = projectBadgeColor(row.label);
+
+      return h_flex()
+        .id(`flt-row-${colIdx}-${rowIdx}-${row.kind}-${row.value}`)
+        .h(30)
+        .px(10)
+        .gap(8)
         .items_center()
-        .justify_center()
-        .text_size(12)
-        .text_color(t.dim)
-        .child("Select a session to resume");
-    }
-
-    const argv = resumeArgv(session) ?? [];
-    const cmdPreview = argv
-      .map((a) => (a.length > 36 && a.includes("/") ? `…/${baseName(a)}` : a))
-      .join(" ");
-    const shortCwd = (session.cwd || "").replace(/^\/Users\/[^/]+/, "~");
-    const age = formatRelativeAge(session.updatedAt);
-    const hasSnippet = Boolean(session.snippet);
+        .justify_between()
+        .rounded(6)
+        .cursor_pointer()
+        .when(selected, (el) => el.bg(t.selected))
+        .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
+        .on_hover((over, cx) => {
+          if (over && (this.filterCol !== colIdx || this.filterIdx !== rowIdx)) {
+            this.filterCol = colIdx;
+            this.filterIdx = rowIdx;
+            cx.notify();
+          }
+        })
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.filterCol = colIdx;
+          this.filterIdx = rowIdx;
+          this.toggleFilterItem(row, cx);
+          this.sessionInput.focus();
+        })
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .min_w(0)
+            .flex_1()
+            .when(row.kind === "agent", (el) => el.child(renderHarnessMark(null, row.value, 13, row.active ? t.accent : t.muted)))
+            .when(row.kind === "project", (el) =>
+              el.child(
+                div()
+                  .size(18)
+                  .flex()
+                  .flex_none()
+                  .items_center()
+                  .justify_center()
+                  .rounded(4)
+                  .bg(alpha(badgeBg, "30"))
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(badgeBg)
+                  .child(letter),
+              ),
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12.5)
+                .font_medium()
+                .text_color(row.active ? t.accent : selected ? t.foreground : alpha(t.foreground, "dd"))
+                .child(row.label),
+            ),
+        )
+        .child(
+          h_flex()
+            .gap(6)
+            .flex_none()
+            .items_center()
+            .child(div().text_size(11).text_color(t.dim).child(String(row.count)))
+            .when(row.active, (el) => el.child(div().text_size(12).font_semibold().text_color(t.accent).child("✓"))),
+        );
+    };
 
     return v_flex()
       .flex_1()
-      .min_w(0)
-      .h(SKILL_LIST_H)
-      .p(14)
-      .gap(10)
-      .overflow_hidden()
+      .h(SESSION_BODY_H)
+      .min_h(0)
       .child(
         h_flex()
-          .gap(8)
-          .items_start()
+          .flex_1()
+          .min_h(0)
           .child(
-            h_flex()
-              .size(22)
-              .mt(1)
+            v_flex()
+              .id("flt-col-left")
+              .w(260)
               .flex_none()
-              .items_center()
-              .justify_center()
-              .rounded(5)
-              .bg(alpha(t.foreground, "0a"))
-              .child(renderHarnessMark(null, session.agent, 14, t.muted)),
+              .p(8)
+              .gap(1)
+              .border_r(1)
+              .border_color(alpha(t.foreground, "10"))
+              .overflow_y_scrollbar()
+              .children(leftRows.map((r, i) => renderColRow(0, r, i))),
           )
           .child(
-            div()
+            v_flex()
+              .id("flt-col-right")
               .flex_1()
               .min_w(0)
-              .text_size(14)
-              .line_height("19px")
-              .font_semibold()
-              .text_color(t.foreground)
-              .child(session.title),
+              .p(8)
+              .gap(1)
+              .overflow_y_scrollbar()
+              .children(
+                rightRows.length > 1
+                  ? rightRows.map((r, i) => renderColRow(1, r, i))
+                  : [
+                      renderColRow(1, rightRows[0], 0),
+                      div().px(10).py(8).text_size(12).text_color(t.dim).child("No projects indexed yet"),
+                    ],
+              ),
           ),
       )
       .child(
         h_flex()
+          .h(34)
+          .px(12)
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .border_t(1)
+          .border_color(alpha(t.foreground, "10"))
+          .bg(alpha(t.foreground, "04"))
+          .child(
+            h_flex()
+              .id("flt-clear-btn")
+              .gap(6)
+              .px(6)
+              .py(3)
+              .rounded(5)
+              .items_center()
+              .cursor_pointer()
+              .when(!hasAny, (el) => el.opacity(0.45))
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.clearSessionFiltersOrQuery(cx);
+                this.sessionInput.focus();
+              })
+              .child(div().text_size(12).text_color(t.muted).child("× Clear filters"))
+              .child(keycap(t, "⇧⌘⌫")),
+          )
+          .child(
+            div()
+              .id("flt-done-btn")
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .cursor_pointer()
+              .bg(alpha(t.foreground, "0c"))
+              .text_size(11)
+              .font_medium()
+              .text_color(t.foreground)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.sessionViewMode = "results";
+                this.sessionInput.focus();
+                cx.notify();
+              })
+              .child("Show results"),
+          ),
+      );
+  }
+
+  renderSessionPreview(t) {
+    const sess = this.sessionPreview?.session || this.sessionPreviewTarget;
+    if (!sess) {
+      return v_flex().flex_1().h(SESSION_BODY_H).items_center().justify_center().text_color(t.dim).child("No session selected");
+    }
+    const argv = this.sessionPreview?.session?.resumeArgv ?? resumeArgv(sess) ?? [];
+    const cmdPreview = argv
+      .map((a) => (a.length > 44 && a.includes("/") ? `…/${baseName(a)}` : a))
+      .join(" ");
+    const shortCwd = (sess.cwd || "").replace(/^\/Users\/[^/]+/, "~");
+    const age = formatRelativeAge(sess.updatedAt);
+    const msgs = this.sessionPreview?.messages || [];
+    const range = this.sessionPreview?.range;
+    const totalMessages = this.sessionPreview?.totalMessages ?? sess.messageCount ?? 0;
+
+    return v_flex()
+      .flex_1()
+      .h(SESSION_BODY_H)
+      .min_h(0)
+      .p(12)
+      .gap(8)
+      .child(
+        h_flex()
           .gap(8)
           .items_center()
-          .text_size(11)
-          .text_color(t.dim)
-          .when(Boolean(shortCwd), (el) => el.child(div().min_w(0).truncate().child(shortCwd)))
-          .when(Boolean(age), (el) => el.child(div().flex_none().child(`· ${age}`)))
-          .when(Boolean(session.meta), (el) => el.child(div().flex_none().truncate().child(`· ${session.meta}`))),
+          .justify_between()
+          .flex_none()
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .min_w(0)
+              .flex_1()
+              .child(
+                div()
+                  .id("preview-back-btn")
+                  .px(6)
+                  .py(2)
+                  .rounded(5)
+                  .flex_none()
+                  .cursor_pointer()
+                  .bg(alpha(t.foreground, "0a"))
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.sessionViewMode = "results";
+                    this.sessionInput.focus();
+                    cx.notify();
+                  })
+                  .child("← Back"),
+              )
+              .child(renderHarnessMark(null, sess.agent, 14, t.muted))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(13.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(sess.title || sess.id),
+              ),
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(11)
+              .text_color(t.dim)
+              .child([shortCwd, sess.branch, age].filter(Boolean).join(" · ")),
+          ),
       )
       .child(
         h_flex()
           .px(9)
-          .py(6)
+          .py(5)
           .gap(8)
+          .flex_none()
           .items_center()
           .rounded(6)
           .bg(alpha(t.foreground, "08"))
           .border_1()
           .border_color(alpha(t.foreground, "10"))
-          .child(div().text_size(10.5).text_color(t.dim).child("RUNS"))
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.accent).child(cmdPreview))),
+          .child(div().text_size(10).font_semibold().text_color(t.dim).child("RUNS"))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.accent).child(cmdPreview || "—"))),
       )
-      .when(hasSnippet || Boolean(session.preview), (el) =>
-        el.child(
-          v_flex()
-            .flex_1()
-            .min_h(0)
-            .p(9)
-            .gap(5)
-            .rounded(6)
-            .bg(alpha(t.foreground, "05"))
-            .overflow_hidden()
-            .when(hasSnippet, (box) =>
-              box
-                .child(div().text_size(10).font_semibold().text_color(t.dim).child("MATCH"))
-                .child(this.renderHighlightedExcerpt(t, session.snippet)),
-            )
-            .when(!hasSnippet && Boolean(session.preview), (box) =>
-              box.child(div().text_size(12).line_height("17px").text_color(alpha(t.foreground, "cc")).child(session.preview)),
-            ),
-        ),
+      .child(
+        this.sessionPreviewLoading
+          ? v_flex().flex_1().items_center().justify_center().text_size(12).text_color(t.dim).child("Loading turns…")
+          : this.sessionPreview?.error
+            ? v_flex().flex_1().p(12).text_size(12).text_color(t.blocked).child(this.sessionPreview.error)
+            : v_flex()
+                .id("session-preview-turns")
+                .flex_1()
+                .min_h(0)
+                .gap(6)
+                .overflow_y_scrollbar()
+                .track_scroll(this.sessionPreviewScroll)
+                .children(
+                  msgs.length
+                    ? msgs.map((m, idx) =>
+                        v_flex()
+                          .id(`preview-turn-${m.msgIdx}-${idx}`)
+                          .p(9)
+                          .gap(4)
+                          .rounded(7)
+                          .bg(m.isAnchor ? alpha(t.accent, "14") : alpha(t.foreground, "06"))
+                          .border_1()
+                          .border_color(m.isAnchor ? alpha(t.accent, "55") : alpha(t.foreground, "0e"))
+                          .child(
+                            h_flex()
+                              .gap(6)
+                              .items_center()
+                              .justify_between()
+                              .child(
+                                h_flex()
+                                  .gap(6)
+                                  .items_center()
+                                  .child(
+                                    div()
+                                      .text_size(10.5)
+                                      .font_semibold()
+                                      .text_color(m.role === "user" ? t.accent : t.muted)
+                                      .child(m.role === "user" ? "USER" : "ASSISTANT"),
+                                  )
+                                  .child(div().text_size(10.5).text_color(t.dim).child(`#${m.msgIdx}`))
+                                  .when(Boolean(m.isAnchor), (el) =>
+                                    el.child(
+                                      div()
+                                        .px(5)
+                                        .py(1)
+                                        .rounded(4)
+                                        .bg(alpha(t.accent, "28"))
+                                        .text_size(9.5)
+                                        .font_semibold()
+                                        .text_color(t.accent)
+                                        .child("MATCH"),
+                                    ),
+                                  ),
+                              )
+                              .child(div().text_size(10.5).text_color(t.dim).child(formatRelativeAge(m.ts))),
+                          )
+                          .child(
+                            div()
+                              .text_size(12)
+                              .line_height("17px")
+                              .text_color(alpha(t.foreground, "dd"))
+                              .child(m.text),
+                          ),
+                      )
+                    : [div().p(12).text_size(12).text_color(t.dim).child("No indexed turns for this session.")],
+                ),
       )
-      .when(!hasSnippet && !session.preview, (el) => el.child(div().flex_1()))
       .child(
         h_flex()
           .flex_none()
           .items_center()
           .justify_between()
-          .gap(8)
           .pt(2)
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(session.id)))
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(
+                range && msgs.length
+                  ? `Turns #${range.startIdx}–#${range.endIdx} of ${totalMessages}`
+                  : `${totalMessages} turns`,
+              ),
+          )
           .child(
             h_flex()
               .gap(6)
-              .flex_none()
               .items_center()
               .child(
                 div()
-                  .id("resume-tab-btn")
-                  .px(8)
-                  .py(3)
-                  .flex_none()
+                  .id("preview-open-tab")
+                  .px(9)
+                  .py(4)
                   .rounded(5)
                   .bg(t.solid)
                   .cursor_pointer()
@@ -3281,10 +4472,9 @@ export default class Pilot extends View {
               )
               .child(
                 div()
-                  .id("resume-split-btn")
-                  .px(8)
-                  .py(3)
-                  .flex_none()
+                  .id("preview-open-split")
+                  .px(9)
+                  .py(4)
                   .rounded(5)
                   .bg(t.raised)
                   .border_1()
@@ -3305,16 +4495,6 @@ export default class Pilot extends View {
   }
 
   renderSessionsBody(t) {
-    const list = this.filteredSessions();
-    if (this.sessionIndex >= list.length) this.sessionIndex = Math.max(0, list.length - 1);
-    const activeSession = list[this.sessionIndex] ?? null;
-    const isFts = this.sessionQuery.trim().length >= 2 && Array.isArray(this.sessionSearchResults);
-    const badge = this.searchingSessions
-      ? "searching…"
-      : isFts
-        ? `${list.length} match${list.length === 1 ? "" : "es"}${this.indexingSessions ? " · indexing…" : ""}`
-        : `${list.length}${this.indexingSessions ? " · indexing…" : ""}`;
-
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -3326,6 +4506,22 @@ export default class Pilot extends View {
       .on_action("pilot_tab_prev", (_e, cx) => {
         cx.stop_propagation();
         this.stepTab(-1, cx);
+      })
+      .on_action("pilot_sort_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.toggleSessionSort(cx);
+      })
+      .on_action("pilot_session_preview", (_e, cx) => {
+        cx.stop_propagation();
+        this.openSessionPreview(cx);
+      })
+      .on_action("pilot_clear_filters", (_e, cx) => {
+        cx.stop_propagation();
+        this.clearSessionFiltersOrQuery(cx);
+      })
+      .on_action("pilot_resume_split", (_e, cx) => {
+        cx.stop_propagation();
+        this.resumeCurrentSession("split", cx);
       })
       .on_action("pilot_back", (_e, cx) => {
         cx.stop_propagation();
@@ -3343,23 +4539,15 @@ export default class Pilot extends View {
           .border_color(alpha(t.foreground, "10"))
           .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
           .child(Input.new(this.sessionInput).flex_1().h_full().text_size(13).text_color(t.foreground))
-          .child(
-            div()
-              .flex_none()
-              .text_size(11)
-              .text_color(t.dim)
-              .child(badge),
-          ),
+          .child(this.renderSortToggle(t)),
       )
-      .child(this.renderSessionScopeBar(t))
+      .child(this.renderSessionFilterChips(t))
       .child(
-        h_flex()
-          .flex_1()
-          .min_h(0)
-          .py(4)
-          .child(this.renderSessionList(t, list))
-          .child(div().w(1).h_full().flex_none().bg(alpha(t.foreground, "10")))
-          .child(this.renderSessionDetail(t, activeSession)),
+        this.sessionViewMode === "filters"
+          ? this.renderSessionFilterPalette(t)
+          : this.sessionViewMode === "preview"
+            ? this.renderSessionPreview(t)
+            : this.renderSessionResultsList(t),
       );
   }
 
@@ -3483,12 +4671,30 @@ export default class Pilot extends View {
               ["esc", "back"],
             ]
         : this.mode === "sessions"
-          ? [
-              ["↵", "open tab"],
-              ["⇧ ↵", "split"],
-              ["tab", "scope"],
-              ["esc", "back"],
-            ]
+          ? this.sessionViewMode === "filters"
+            ? [
+                ["↑ ↓", "move"],
+                ["← →", "col"],
+                ["↵", "toggle"],
+                ["tab", "results"],
+                ["esc", "pop"],
+              ]
+            : this.sessionViewMode === "preview"
+              ? [
+                  ["↵", "open tab"],
+                  ["⌘ ↵", "split"],
+                  ["j/k", "scroll"],
+                  ["esc", "back"],
+                ]
+              : [
+                  ["↑ ↓", "move"],
+                  ["↵", "open"],
+                  ["⌘ ↵", "split"],
+                  ["⌃ p", "preview"],
+                  ["⌃ s", "sort"],
+                  ["tab", "filters"],
+                  ["esc", "close"],
+                ]
           : [
               ["↵", "select"],
               ["esc", this.groupStack.length ? "back" : "close"],

@@ -2,9 +2,11 @@
 // Unit checks for Pilot (model.js + session-extract.mjs + session-index.mjs).
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } = require("node:fs");
+const net = require("node:net");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 
 async function main() {
   const model = await import("./model.js");
@@ -14,6 +16,11 @@ async function main() {
   let passed = 0;
   const test = (name, fn) => {
     fn();
+    passed++;
+    console.log(`  ok  ${name}`);
+  };
+  const testAsync = async (name, fn) => {
+    await fn();
     passed++;
     console.log(`  ok  ${name}`);
   };
@@ -361,13 +368,14 @@ async function main() {
 
         // Full-text search matches across both harnesses with highlighted snippets
         const hits = index.querySearchSessions(db, "espresso", { agent: "all" });
-        assert.equal(hits.length, 1);
-        assert.equal(hits[0].agent, "pi");
-        assert.match(hits[0].snippet, /«espresso»/i);
+        assert.equal(hits.sessions.length, 1);
+        assert.equal(hits.sessions[0].agent, "pi");
+        assert.match(hits.sessions[0].snippet, /«espresso»/i);
+        assert.equal(hits.matchMode, "fts_and");
 
         const clHits = index.querySearchSessions(db, "leader.back", { agent: "claude" });
-        assert.equal(clHits.length, 1);
-        assert.equal(clHits[0].id, "cl-1");
+        assert.equal(clHits.sessions.length, 1);
+        assert.equal(clHits.sessions[0].id, "cl-1");
 
         // Folder scoping restricts results
         assert.equal(index.queryRecentSessions(db, { cwd: "/Users/me/repo" }).length, 1);
@@ -812,6 +820,399 @@ async function main() {
     });
   }
   if (senderTmpDir) rmSync(senderTmpDir, { recursive: true, force: true });
+
+  // ---- Session Search v2 checks ----
+
+  test("session search v2: query parser, FTS builder, highlight spans, and CLI arg mapping", () => {
+    const p = model.parseSearchQuery('native rust agent:pi project:pilot days:7 branch:main role:user herdr-t3 session-index.mjs "exact phrase" "unclosed');
+    assert.deepEqual(p.filters, { agent: "pi", project: "pilot", days: 7, branch: "main", role: "user" });
+    assert.ok(p.terms.some((t) => t.text === "exact phrase" && t.exact));
+    assert.ok(p.terms.some((t) => t.text === "herdr-t3" && t.phrase && !t.exact));
+    assert.ok(p.terms.some((t) => t.text === "session-index.mjs" && t.phrase));
+    assert.ok(p.terms.some((t) => t.text === "unclosed" && !t.exact));
+
+    const andExpr = model.buildFtsMatch(p.terms, "and");
+    assert.match(andExpr, /"native"\* AND "rust"\*/);
+    assert.match(andExpr, /"exact phrase"/);
+    assert.ok(!andExpr.includes('"exact phrase"*'), "exact phrases do not get prefix wildcard");
+    const orExpr = model.buildFtsMatch([{ text: "alpha", exact: false }, { text: "beta", exact: false }], "or");
+    assert.equal(orExpr, '"alpha"* OR "beta"*');
+
+    const spans = model.computeHighlightSpans("Hello «Native» «Rust» world");
+    assert.equal(spans.plain, "Hello Native Rust world");
+    assert.deepEqual(spans.highlights, [{ start: 6, end: 12 }, { start: 13, end: 17 }]);
+
+    const clamped = model.clampMarkedSnippet("a ".repeat(150) + "«target» tail " + "b ".repeat(150), 80);
+    assert.ok(clamped.plain.length <= 80);
+    assert.match(clamped.snippet, /«target»/);
+    assert.equal(clamped.highlights.length, 1);
+    assert.equal(clamped.plain.slice(clamped.highlights[0].start, clamped.highlights[0].end), "target");
+
+    const cliFlags = model.paramsToCliArgs({
+      query: "rust",
+      messageLimit: 20,
+      group: true,
+      excludeSession: ["pi:/a.jsonl", "id-1"],
+      empty: "",
+      ignored: false,
+    });
+    assert.deepEqual(cliFlags, [
+      "--query", "rust",
+      "--message-limit", "20",
+      "--group",
+      "--exclude-session", "pi:/a.jsonl",
+      "--exclude-session", "id-1",
+    ]);
+  });
+
+  test("session search v2: v3 -> v4 schema migration preserves skill_uses and creates v4 FTS tables", () => {
+    const root = mkdtempSync(join(tmpdir(), "pilot-v3-mig-"));
+    try {
+      const dbPath = join(root, "sessions.sqlite");
+      // Build a fixture v3 database with a legacy sessions table and skill_uses row.
+      const v3 = new DatabaseSync(dbPath);
+      v3.exec(`
+        CREATE TABLE index_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        INSERT INTO index_meta VALUES ('schema_version', '3');
+        CREATE TABLE sessions (key TEXT PRIMARY KEY, agent TEXT NOT NULL, id TEXT NOT NULL, search_text TEXT NOT NULL DEFAULT '');
+        INSERT INTO sessions VALUES ('pi:/old.jsonl', 'pi', 'old', 'legacy body');
+        CREATE TABLE skill_uses (
+          session_key TEXT NOT NULL, agent TEXT NOT NULL, skill_name TEXT NOT NULL,
+          user_invoked INTEGER NOT NULL DEFAULT 0, agent_invoked INTEGER NOT NULL DEFAULT 0,
+          used_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_key, skill_name)
+        );
+        INSERT INTO skill_uses VALUES ('pi:/old.jsonl', 'pi', 'writing', 1, 0, 1700000000000);
+      `);
+      v3.close();
+
+      assert.equal(index.INDEX_SCHEMA_VERSION, "4");
+      const db = index.openIndexDb(dbPath);
+      try {
+        assert.equal(index.getMetaValue(db, "schema_version"), "4");
+        assert.equal(index.getMetaValue(db, "rebuilding"), "1");
+        // skill_uses preserved across migration
+        const { counts } = index.querySkillCounts(db);
+        assert.equal(counts.writing.total, 1);
+        // v4 tables exist
+        const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+        for (const t of ["sessions", "messages", "sessions_fts", "sessions_trigram", "messages_fts", "skill_uses"]) {
+          assert.ok(tables.has(t), `missing v4 table ${t}`);
+        }
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("session search v2: streaming >600KB transcript, nested Pi subagents, search cascade, read, and facets", () => {
+    const root = mkdtempSync(join(tmpdir(), "pilot-v4-full-"));
+    try {
+      const fakeHome = join(root, "home");
+      const dbPath = join(root, "sessions.sqlite");
+      const piDir = join(fakeHome, ".pi", "agent", "sessions", "--Users-me-pilot--");
+      const clDir = join(fakeHome, ".claude", "projects", "-Users-me-thoughtbox");
+      mkdirSync(piDir, { recursive: true });
+      mkdirSync(clDir, { recursive: true });
+
+      const now = Date.now();
+      const parentStem = "2026-12-14T10-00-00-000Z_parent-big";
+      const bigFile = join(piDir, `${parentStem}.jsonl`);
+      const padLine = (n, txt) => JSON.stringify({
+        type: "message",
+        timestamp: new Date(now - (40 - n) * 60_000).toISOString(),
+        message: { role: n % 2 === 0 ? "user" : "assistant", content: [{ type: "text", text: txt }] },
+      });
+      // Build a > 650 KB JSONL with a unique token right in the middle (~330 KB) that v3's 512KB/48KB cap would miss.
+      const lines = [
+        JSON.stringify({ type: "session", id: "parent-big", cwd: "/Users/me/pilot", branch: "feat/search-v2" }),
+        JSON.stringify({ type: "model_change", modelId: "claude-opus-4-6" }),
+      ];
+      for (let i = 0; i < 20; i++) {
+        const body = i === 10
+          ? `Middle anchor turn containing UNIQUE_MIDFILE_QUASAR_TOKEN and herdr-t3 details. ${"filler ".repeat(4800)}`
+          : `Turn ${i} routine log data ${"alpha ".repeat(5500)}`;
+        lines.push(padLine(i, body));
+      }
+      writeFileSync(bigFile, lines.join("\n") + "\n");
+      assert.ok(statSync(bigFile).size > 600 * 1024, "fixture Pi transcript must exceed 600 KB");
+
+      // Nested Pi subagent run under <cwd>/<parent-stem>/<sub-id>/run-0/session.jsonl
+      const subDir = join(piDir, parentStem, "sub-abc", "run-0");
+      mkdirSync(subDir, { recursive: true });
+      const subFile = join(subDir, "session.jsonl");
+      writeFileSync(subFile, [
+        JSON.stringify({ type: "session", id: "sub-run-0", cwd: "/Users/me/pilot" }),
+        JSON.stringify({ type: "message", timestamp: new Date(now - 5000).toISOString(), message: { role: "user", content: [{ type: "text", text: "Subagent analyzing UNIQUE_MIDFILE_QUASAR_TOKEN" }] } }),
+      ].join("\n") + "\n");
+
+      // Claude session with title "Thoughtbox RS" (for trigram substring test: "box")
+      const clFile = join(clDir, "cl-thoughtbox.jsonl");
+      writeFileSync(clFile, [
+        JSON.stringify({ type: "summary", summary: "Thoughtbox RS native GPUI benchmark", cwd: "/Users/me/thoughtbox", gitBranch: "main" }),
+        JSON.stringify({ type: "user", timestamp: new Date(now - 5 * 86_400_000).toISOString(), cwd: "/Users/me/thoughtbox", gitBranch: "main", message: { content: "Compare native rust render speed" } }),
+        JSON.stringify({ type: "assistant", timestamp: new Date(now - 5 * 86_400_000 + 1000).toISOString(), cwd: "/Users/me/thoughtbox", gitBranch: "main", message: { model: "claude-sonnet-4-5", content: [{ type: "text", text: "Native GPUI build achieved 0px diff with obsidian-substring-needle." }] } }),
+      ].join("\n") + "\n");
+      const fiveDaysAgo = new Date(now - 5 * 86_400_000);
+      utimesSync(clFile, fiveDaysAgo, fiveDaysAgo);
+
+      const db = index.openIndexDb(dbPath);
+      try {
+        const s = index.syncIndex(db, { home: fakeHome });
+        assert.equal(s.indexed, 3);
+        assert.equal(index.isRebuilding(db), false);
+
+        // 1. Mid-file token at ~330KB found in full streaming transcript + subagent linked via parent_key
+        const midRes = index.querySearchSessions(db, "UNIQUE_MIDFILE_QUASAR_TOKEN", { group: true, subagents: "demote" });
+        assert.equal(midRes.matchMode, "fts_and");
+        assert.equal(midRes.relaxedFrom, null);
+        assert.equal(midRes.sessions.length, 2);
+        const parentHit = midRes.sessions.find((x) => x.id === "parent-big");
+        const subHit = midRes.sessions.find((x) => x.id === "sub-run-0");
+        assert.ok(parentHit && parentHit.matchedMsgIdx === 10, "exact mid-file msgIdx found");
+        assert.equal(parentHit.isSubagent, false);
+        assert.ok(parentHit.matchCount >= 1);
+        assert.ok(subHit && subHit.isSubagent === true);
+        assert.equal(subHit.parentKey, `pi:${bigFile}`);
+        assert.ok(midRes.messages.length >= 2);
+
+        // 2. excludeSession hides parent session by path, pi:<path>, or id and increments hiddenExcluded
+        const exclRes = index.querySearchSessions(db, "UNIQUE_MIDFILE_QUASAR_TOKEN", {
+          excludeSession: [bigFile, `pi:${bigFile}`, "parent-big"],
+        });
+        assert.equal(exclRes.hiddenExcluded, 1);
+        assert.equal(exclRes.sessions.length, 1);
+        assert.equal(exclRes.sessions[0].id, "sub-run-0");
+
+        // 3. OR fallback sets relaxedFrom: "and"
+        const orRes = index.querySearchSessions(db, "UNIQUE_MIDFILE_QUASAR_TOKEN nonexistentxyztoken");
+        assert.equal(orRes.matchMode, "fts_or");
+        assert.equal(orRes.relaxedFrom, "and");
+        assert.ok(orRes.sessions.length >= 1);
+
+        // 4. sessions_trigram finds mid-word substring "box" -> "Thoughtbox"
+        const triRes = index.querySearchSessions(db, "box");
+        assert.equal(triRes.matchMode, "trigram");
+        assert.equal(triRes.sessions.length, 1);
+        assert.equal(triRes.sessions[0].id, "cl-thoughtbox");
+
+        // 5. Bounded recent LIKE fallback finds mid-word substring in message body
+        const likeRes = index.querySearchSessions(db, "sidian-substr");
+        assert.equal(likeRes.matchMode, "substring");
+        assert.equal(likeRes.sessions.length, 1);
+        assert.equal(likeRes.sessions[0].id, "cl-thoughtbox");
+
+        // 6. sort: "newest" orders by updatedAt DESC
+        const newestRes = index.querySearchSessions(db, "UNIQUE_MIDFILE_QUASAR_TOKEN", { sort: "newest" });
+        assert.equal(newestRes.sort, "newest");
+
+        // 7. Bounded `read` around msgIdx 10 with window 2
+        const rd = index.queryReadSession(db, {
+          session: `pi:${bigFile}`,
+          around: 10,
+          window: 2,
+          maxTurnChars: 300,
+          maxChars: 12000,
+        });
+        assert.equal(rd.ok, true);
+        assert.equal(rd.totalMessages, 20);
+        assert.deepEqual(rd.range, { startIdx: 8, endIdx: 12 });
+        assert.equal(rd.hasBefore, true);
+        assert.equal(rd.hasAfter, true);
+        assert.equal(rd.nextFrom, 13);
+        const anchor = rd.messages.find((m) => m.msgIdx === 10);
+        assert.ok(anchor && anchor.isAnchor === true);
+        assert.ok(anchor.text.length <= 4000, "anchor turn respects >=4000 cap");
+        const neighbor = rd.messages.find((m) => m.msgIdx === 9);
+        assert.ok(neighbor && neighbor.truncated === true && neighbor.text.length <= 300);
+        assert.deepEqual(rd.session.resumeArgv, ["pi", "--session", bigFile]);
+
+        // read missing session -> NOT_FOUND
+        const missing = index.queryReadSession(db, { session: "nope:missing" });
+        assert.equal(missing.ok, false);
+        assert.equal(missing.code, "NOT_FOUND");
+
+        // 8. `facets` counts windows, agents, projects, branches accurately
+        const fac = index.queryFacets(db, { subagents: "exclude" });
+        assert.equal(fac.total, 2);
+        assert.equal(fac.windows.today, 1);
+        assert.equal(fac.windows["7d"], 2);
+        assert.equal(fac.agents.find((a) => a.id === "pi")?.count, 1);
+        assert.equal(fac.agents.find((a) => a.id === "claude")?.count, 1);
+        assert.ok(fac.projects.some((p) => p.project === "pilot"));
+        assert.ok(fac.projects.some((p) => p.project === "thoughtbox"));
+        assert.ok(fac.branches.some((b) => b.branch === "feat/search-v2"));
+
+        // 9. `list` excludes subagents by default
+        const listed = index.queryListSessions(db, {});
+        assert.equal(listed.sessions.length, 2);
+        assert.ok(listed.sessions.every((x) => !x.isSubagent));
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("session search v2: UI pure state machine, header skipping, filter palette, and resumeArgv", () => {
+    const rows = model.sessionResultRows({
+      sessions: [{ key: "pi:/a.jsonl", id: "a", agent: "pi", title: "Alpha", file: "/a.jsonl" }],
+      messages: [{ sessionKey: "claude:c1", sessionId: "c1", agent: "claude", sessionTitle: "Beta", msgIdx: 4, snippet: "«hit»" }],
+    });
+    assert.equal(rows[0].kind, "header");
+    assert.equal(model.firstSelectable(rows), 1);
+    assert.equal(model.moveSelectable(rows, 1, 1), 3, "skips Messages header");
+    assert.equal(model.moveSelectable(rows, 3, 1), 1, "wraps cleanly back to first selectable");
+
+    const fromMsg = model.rowSession(rows[3]);
+    assert.deepEqual(model.resumeArgv(fromMsg), ["claude", "--resume", "c1"]);
+    assert.equal(fromMsg.matchedMsgIdx, 4);
+
+    // Escape pop ladder
+    assert.equal(model.sessionBackAction({ viewMode: "preview", query: "foo" }), "results");
+    assert.equal(model.sessionBackAction({ viewMode: "filters", query: "foo" }), "results");
+    assert.equal(model.sessionBackAction({ viewMode: "results", query: "foo" }), "clear-query");
+    assert.equal(model.sessionBackAction({ viewMode: "results", query: "" }), "exit");
+
+    // Filter state mutual exclusion + toggle off + clear
+    let flt = model.nextFilterState(model.EMPTY_SESSION_FILTERS, "cwd", "/Users/me/pilot");
+    assert.equal(flt.cwd, "/Users/me/pilot");
+    flt = model.nextFilterState(flt, "project", "agents2");
+    assert.equal(flt.project, "agents2");
+    assert.equal(flt.cwd, null);
+    flt = model.nextFilterState(flt, "project", "agents2");
+    assert.equal(flt.project, null);
+    flt = model.nextFilterState(flt, "agent", "pi");
+    assert.equal(model.hasActiveFilters(flt), true);
+    flt = model.nextFilterState(flt, "clear");
+    assert.equal(model.hasActiveFilters(flt), false);
+
+    // Recent searches dedupe + cap
+    assert.deepEqual(model.pushRecentSearch(["Rust", "sqlite"], "rust", 8), ["rust", "sqlite"]);
+
+    // Filter palette columns
+    const [left, right] = model.filterPaletteColumns(
+      { windows: { today: 2, "3d": 4, "7d": 8, "30d": 12 }, agents: [{ id: "pi", count: 9 }], projects: [{ project: "pilot", count: 5 }] },
+      { agent: "pi", days: 7 },
+    );
+    assert.ok(left.some((r) => r.kind === "days" && r.value === 7 && r.active && r.count === 8));
+    assert.ok(left.some((r) => r.kind === "agent" && r.value === "pi" && r.active && r.count === 9));
+    assert.ok(right.some((r) => r.kind === "project" && r.value === "pilot" && r.count === 5));
+  });
+
+  await testAsync("session search v2: warm TCP daemon auth, pipelining, sync --path, and clean stop", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pilot-daemon-test-"));
+    const stateDir = join(root, "state");
+    const fakeHome = join(root, "home");
+    const dbPath = join(root, "sessions.sqlite");
+    const piDir = join(fakeHome, ".pi", "agent", "sessions", "--Users-me-demo--");
+    mkdirSync(piDir, { recursive: true });
+
+    const s1 = join(piDir, "2026-12-14T11-00-00-000Z_d1.jsonl");
+    writeFileSync(s1, [
+      JSON.stringify({ type: "session", id: "d1", cwd: "/Users/me/demo", branch: "main" }),
+      JSON.stringify({ type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "text", text: "Warm daemon latency benchmark query" }] } }),
+      JSON.stringify({ type: "message", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "Loopback TCP NDJSON responded in 2ms." }] } }),
+    ].join("\n") + "\n");
+
+    const script = join(__dirname, "session-index.mjs");
+    try {
+      // Seed DB first so daemon starts with data ready
+      const syncRun = spawnSync(process.execPath, [script, "sync", "--db", dbPath, "--path", s1], { encoding: "utf8", timeout: 8000 });
+      assert.equal(syncRun.status, 0, syncRun.stderr);
+
+      // Start detached warm daemon in isolated temp stateDir + dbPath
+      const startRun = spawnSync(
+        process.execPath,
+        [script, "serve", "--detach", "--state-dir", stateDir, "--db", dbPath, "--home", fakeHome, "--idle-ms", "60000", "--no-watch"],
+        { encoding: "utf8", timeout: 8000 },
+      );
+      assert.equal(startRun.status, 0, startRun.stderr || startRun.stdout);
+      const started = JSON.parse(startRun.stdout.trim());
+      assert.equal(started.ok, true);
+      assert.equal(started.reused, false);
+      assert.ok(started.port > 0 && started.token);
+
+      // Verify daemon.json + daemon.token permissions (0600) and version === 2
+      const stateJson = JSON.parse(readFileSync(join(stateDir, "daemon.json"), "utf8"));
+      assert.equal(stateJson.version, 2);
+      assert.equal(stateJson.schemaVersion, "4");
+      assert.equal(statSync(join(stateDir, "daemon.token")).mode & 0o777, 0o600);
+
+      // Second --detach reuses the running daemon
+      const reuseRun = spawnSync(
+        process.execPath,
+        [script, "serve", "--detach", "--state-dir", stateDir, "--db", dbPath, "--home", fakeHome, "--no-watch"],
+        { encoding: "utf8", timeout: 5000 },
+      );
+      assert.equal(reuseRun.status, 0);
+      assert.equal(JSON.parse(reuseRun.stdout.trim()).reused, true);
+
+      // Wrong token must return UNAUTHORIZED and close socket
+      const badRes = await new Promise((resolve, reject) => {
+        const sock = net.connect(started.port, "127.0.0.1");
+        let buf = "";
+        sock.on("error", reject);
+        sock.on("connect", () => sock.write(JSON.stringify({ id: 1, token: "0".repeat(64), op: "ping" }) + "\n"));
+        sock.on("data", (d) => { buf += d.toString("utf8"); });
+        sock.on("close", () => resolve(JSON.parse(buf.trim())));
+      });
+      assert.equal(badRes.ok, false);
+      assert.equal(badRes.code, "UNAUTHORIZED");
+
+      // Valid persistent socket pipelines search, read, facets, and targeted sync
+      const s2 = join(piDir, "2026-12-14T11-05-00-000Z_d2.jsonl");
+      writeFileSync(s2, [
+        JSON.stringify({ type: "session", id: "d2", cwd: "/Users/me/demo" }),
+        JSON.stringify({ type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "text", text: "Freshly nudged zephyr turn" }] } }),
+      ].join("\n") + "\n");
+
+      const responses = await new Promise((resolve, reject) => {
+        const sock = net.connect(started.port, "127.0.0.1");
+        const out = new Map();
+        let buf = "";
+        const send = (obj) => sock.write(JSON.stringify(obj) + "\n");
+        sock.on("error", reject);
+        sock.on("connect", () => {
+          send({ id: 1, token: started.token, op: "search", params: { query: "latency benchmark", group: true } });
+          send({ id: 2, op: "read", params: { session: `pi:${s1}`, around: 1, window: 1 } });
+          send({ id: 3, op: "facets", params: {} });
+          send({ id: 4, op: "sync", params: { path: s2 } });
+          send({ id: 5, op: "search", params: { query: "zephyr" } });
+        });
+        sock.on("data", (d) => {
+          buf += d.toString("utf8");
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const msg = JSON.parse(buf.slice(0, nl));
+            buf = buf.slice(nl + 1);
+            out.set(msg.id, msg);
+            if (out.size === 5) {
+              sock.end();
+              resolve(out);
+            }
+          }
+        });
+      });
+
+      assert.equal(responses.get(1).ok, true);
+      assert.equal(responses.get(1).sessions.length, 1);
+      assert.equal(responses.get(1).messages.length, 1);
+      assert.equal(responses.get(2).ok, true);
+      assert.equal(responses.get(2).messages.find((m) => m.isAnchor)?.msgIdx, 1);
+      assert.equal(responses.get(3).ok, true);
+      assert.equal(responses.get(3).total, 1);
+      assert.equal(responses.get(4).ok, true);
+      assert.equal(responses.get(4).indexed, 1);
+      assert.equal(responses.get(5).ok, true);
+      assert.equal(responses.get(5).sessions[0].id, "d2");
+    } finally {
+      spawnSync(process.execPath, [script, "serve", "--stop", "--state-dir", stateDir], { stdio: "ignore", timeout: 5000 });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   console.log(`All ${passed} checks passed.`);
 }

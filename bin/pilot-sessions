@@ -1,4 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec node "$ROOT/mod/pilot/session-index.mjs" "$@"
+
+find_node() {
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return
+  fi
+  for cand in \
+    "$HOME/.local/share/mise/shims/node" \
+    "/opt/homebrew/bin/node" \
+    "/usr/local/bin/node"
+  do
+    if [ -x "$cand" ]; then
+      echo "$cand"
+      return
+    fi
+  done
+  echo "node"
+}
+
+NODE_BIN="$(find_node)"
+exec "$NODE_BIN" "$ROOT/mod/pilot/session-index.mjs" "$@"
