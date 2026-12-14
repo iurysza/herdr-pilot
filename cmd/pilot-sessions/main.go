@@ -1,7 +1,7 @@
-// Command pilot-sessions is the native query engine for the Pilot session
-// index. It reads the same v4 SQLite DB as mod/pilot/session-index.mjs and
-// prints the same JSON. Indexing (sync) and the warm daemon stay in Node
-// until Slice 2.
+// Command pilot-sessions is the native query and indexing engine for the Pilot
+// session index. It reads and writes the same v4 SQLite DB as
+// mod/pilot/session-index.mjs and prints the same JSON. The warm TCP daemon
+// stays in Node until Slice 3.
 //
 // Exit codes: 0 ok, 1 runtime error or not found, 2 usage / invalid request.
 package main
@@ -12,22 +12,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/iurysza/herdr-pilot/internal/extract"
 	"github.com/iurysza/herdr-pilot/internal/jsutil"
 	"github.com/iurysza/herdr-pilot/internal/query"
 	"github.com/iurysza/herdr-pilot/internal/schema"
 	"github.com/iurysza/herdr-pilot/internal/tags"
 )
 
-const usage = "Usage: pilot-sessions <search|read|list|facets|skill-counts|stats|tag> [flags]\n"
+const usage = "Usage: pilot-sessions <search|read|list|facets|skill-counts|stats|tag|sync> [flags]\n"
 
 var (
 	repeatable = map[string]bool{"exclude-session": true, "tag": true}
-	booleans   = map[string]bool{"group": true, "direct": true, "no-sync": true, "no-daemon": true, "rebuild": true, "all": true, "unlock": true, "detach": true, "stop": true, "status": true, "no-watch": true}
+	booleans   = map[string]bool{"group": true, "direct": true, "no-sync": true, "no-daemon": true, "rebuild": true, "all": true, "unlock": true, "detach": true, "stop": true, "status": true, "no-watch": true, "recent-only": true, "no-hc": true}
 )
 
 type args struct {
@@ -177,7 +179,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	}
 	cmd := a.pos[0]
 	switch cmd {
-	case "search", "read", "context", "list", "facets", "skill-counts", "stats", "tag":
+	case "search", "read", "context", "list", "facets", "skill-counts", "stats", "tag", "sync":
 	default:
 		fmt.Fprint(stderr, usage)
 		return 2
@@ -293,8 +295,51 @@ func dispatch(cmd string, a args, dbPath string, out io.Writer) (int, error) {
 		return 0, err
 	case "tag":
 		return runTag(db, a, out)
+	case "sync":
+		return runSync(db, a, dbPath, out)
 	}
 	return 2, exitErr{2, "unknown command"}
+}
+
+func runSync(db *sql.DB, a args, dbPath string, out io.Writer) (int, error) {
+	if a.bools["unlock"] {
+		defer os.Remove(filepath.Join(os.TempDir(), "pilot-index.lock")) //nolint:errcheck
+	}
+	opts := extract.SyncOptions{
+		Agent:      or(a.str("agent"), "all"),
+		Home:       a.str("home"),
+		RecentOnly: a.bools["recent-only"],
+		Path:       a.str("path"),
+		Terminal:   a.str("terminal"),
+		TagsFile:   a.str("tags-file"),
+		NoHC:       a.bools["no-hc"],
+	}
+	if !a.bools["all"] && a.has("budget-ms") {
+		n := a.num("budget-ms")
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+			return 2, exitErr{2, "--budget-ms must be a non-negative number"}
+		}
+		opts.BudgetMs = int64(n)
+	}
+	maxFlag := "max-to-index"
+	if !a.has(maxFlag) && a.has("limit") {
+		maxFlag = "limit"
+	}
+	if a.has(maxFlag) {
+		n := a.num(maxFlag)
+		if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
+			return 2, exitErr{2, "--" + maxFlag + " must be a positive number"}
+		}
+		opts.MaxToIndex = int(n)
+	}
+	res, err := extract.Sync(db, opts)
+	if err != nil {
+		return 1, err
+	}
+	return 0, emit(out, struct {
+		extract.SyncResult
+		DBPath string `json:"dbPath"`
+	}{res, dbPath}, true)
 }
 
 // runTag appends one ledger row and applies it to session_tags when the

@@ -36,6 +36,9 @@ func TestExitCodes(t *testing.T) {
 		{[]string{"skill-counts", "--db", db}, 0},
 		{[]string{"stats", "--db", db}, 0},
 		{[]string{"tag", "--db", db, "--tags-file", filepath.Join(t.TempDir(), "t.jsonl"), "--tag", "k=v"}, 2},
+		{[]string{"sync", "--db", db, "--home", t.TempDir(), "--no-hc", "--tags-file", filepath.Join(t.TempDir(), "t.jsonl")}, 0},
+		{[]string{"sync", "--db", db, "--budget-ms", "nope"}, 2},
+		{[]string{"sync", "--db", db, "--max-to-index", "0"}, 2},
 		{[]string{"search", "--db", "/dev/null/x/s.sqlite", "x"}, 1},
 	}
 	for _, c := range cases {

@@ -1,13 +1,14 @@
 # pilot-sessions (Go)
 
-Native query engine for the Pilot session index. It reads the v4 SQLite DB that
-`mod/pilot/session-index.mjs` writes and prints the same JSON. Slice 1 covers
-queries and tags only; `sync`, the warm daemon and ledger ingestion stay in Node
-until Slice 2.
+Native query and indexing engine for the Pilot session index. It reads and
+writes the v4 SQLite DB shared with `mod/pilot/session-index.mjs` and prints
+the same JSON. Slice 1 covers queries and tags; Slice 2 adds streaming
+6-harness extractors, parallel `sync`, tag ledger ingestion and live `hc` label
+harvest. The warm TCP daemon stays in Node until Slice 3.
 
 Build: `scripts/build-native.sh [out]` (CGO, `-tags sqlite_fts5`, `mattn/go-sqlite3`).
 
-Commands: `search`, `read` (`context`), `list`, `facets`, `skill-counts`, `stats`, `tag`.
+Commands: `search`, `read` (`context`), `list`, `facets`, `skill-counts`, `stats`, `tag`, `sync`.
 Exit codes: `0` ok, `1` runtime error or session not found, `2` usage or invalid request.
 
 ## Parity with Node
@@ -64,6 +65,17 @@ pilot-sessions tag --terminal ws/t5 --created-ms <ms> [--cwd /abs] --tag k=v
 
 `tag` appends the row first. When the session is already indexed it also writes
 the pairs into `session_tags` and returns `applied: true` with the
-`sessionKey`. Terminal-keyed rows are only logged here. Slice 2 resolves them
-during `sync` (`proj close` runs `pilot-sessions sync --terminal <t>`). Live
-label names for Slice 2 harvest: `pi.session.id` and `claude.session`.
+`sessionKey`. Terminal-keyed rows are resolved during `sync` via live `hc`
+labels or unambiguous `(cwd, created_at)` fallback.
+
+### Sync & `hc` label harvest
+
+```sh
+pilot-sessions sync [--agent all|pi|claude|codex|cursor|agy|opencode]
+  [--path <file>] [--terminal <t>] [--recent-only] [--budget-ms <ms>]
+  [--max-to-index <n>] [--rebuild] [--db <path>] [--tags-file <path>] [--no-hc]
+```
+
+- Parallel discovery + bounded worker-pool extraction + single-writer 25-session chunked transactions (`PRAGMA shrink_memory` after full backfill).
+- Ingests `tags.jsonl` (session-keyed via `(agent, id)` and terminal-keyed via live `hc` or unambiguous `(cwd, created_at)` window) and harvests non-internal `hc` labels (skipping `herdr.*`, `where`, and `*.session*` pointer keys).
+- `sync --terminal <t>` performs a fast targeted sync for one terminal (`hc get <t> --json`, indexes its transcript if dirty/missing, harvests its labels and matching ledger rows) designed for `proj close` right before `hc rm`.
