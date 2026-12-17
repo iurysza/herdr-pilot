@@ -174,6 +174,10 @@ func main() {
 }
 
 func run(argv []string, stdout, stderr io.Writer) int {
+	// Help must win before any side effect: no DB open, no daemon, no ledger write.
+	if topic, ok := helpTopic(argv); ok {
+		return printHelp(topic, stdout, stderr)
+	}
 	a := parseArgs(argv)
 	if len(a.pos) == 0 {
 		fmt.Fprint(stderr, usage)
