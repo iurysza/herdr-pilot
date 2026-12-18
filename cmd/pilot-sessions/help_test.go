@@ -19,7 +19,7 @@ func TestHelpHasNoSideEffects(t *testing.T) {
 	db := filepath.Join(dir, "s.sqlite")
 	tf := filepath.Join(dir, "tags.jsonl")
 
-	cmds := []string{"search", "read", "context", "list", "facets", "skill-counts", "stats", "tag", "sync", "serve"}
+	cmds := []string{"search", "read", "context", "list", "facets", "skill-counts", "stats", "tag", "sync", "inspect-session", "serve"}
 	var cases [][]string
 	cases = append(cases, []string{"--help"}, []string{"-h"}, []string{"help"})
 	for _, c := range cmds {

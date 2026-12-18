@@ -37,6 +37,9 @@ var commandUsage = map[string]string{
        [--max-to-index <n>] [--rebuild] [--unlock] [--db <path>] [--tags-file <path>]
        [--home <dir>] [--no-hc]
 `,
+	"inspect-session": `Usage: pilot-sessions inspect-session --id <session> --project <slug> --harness <pi|claude|codex|agy|opencode|cursor>
+       [--limit n] [--max-bytes n] [--max-turn-bytes n] [--db path] [--direct|--no-daemon]
+`,
 	"serve": `Usage: pilot-sessions serve [--detach|--stop|--status] [--idle-ms n] [--db path]
        [--state-dir dir] [--tags-file path] [--home dir] [--no-watch] [--no-hc]
 `,
@@ -56,6 +59,7 @@ Commands:
   stats         Index statistics
   tag           Append a tag row to the ledger
   sync          Index session transcripts into the DB
+  inspect-session  Read-only, project-verified, bounded session inspection
   serve         Run or control the warm daemon
 
 Run 'pilot-sessions <command> --help' for command flags.
