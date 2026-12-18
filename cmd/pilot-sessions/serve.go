@@ -55,8 +55,8 @@ func runServe(a args, out io.Writer) int {
 	return 0
 }
 
-// daemonOps are the commands the warm daemon can answer (Node parity, plus tag).
-var daemonOps = map[string]bool{"search": true, "list": true, "read": true, "context": true, "facets": true, "skill-counts": true, "stats": true}
+// daemonOps are the commands the warm daemon can answer (Node parity, plus tag/inspect-session).
+var daemonOps = map[string]bool{"search": true, "list": true, "read": true, "context": true, "facets": true, "skill-counts": true, "stats": true, "inspect-session": true}
 
 func kebabToCamel(k string) string {
 	parts := strings.Split(k, "-")
@@ -69,7 +69,7 @@ func kebabToCamel(k string) string {
 }
 
 // cliSkip are flags that configure the CLI itself, not the query.
-var cliSkip = map[string]bool{"db": true, "state-dir": true, "home": true, "tags-file": true, "direct": true, "no-daemon": true, "no-sync": true, "rebuild": true}
+var cliSkip = map[string]bool{"db": true, "state-dir": true, "home": true, "tags-file": true, "direct": true, "no-daemon": true, "no-sync": true, "rebuild": true, "json": true}
 
 func rpcParams(cmd string, a args) map[string]any {
 	p := map[string]any{}
@@ -135,18 +135,26 @@ func viaDaemon(cmd string, a args, dbPath string, out io.Writer) (int, bool) {
 	if json.Unmarshal(m["ok"], &ok) != nil {
 		return 0, false
 	}
+	if !ok {
+		var code, errMsg string
+		_ = json.Unmarshal(m["code"], &code)
+		_ = json.Unmarshal(m["error"], &errMsg)
+		// Older warm daemons may not support newer ops (e.g. inspect-session):
+		// fall back to in-process cleanly without writing the daemon error.
+		if code == "INVALID_REQUEST" && strings.HasPrefix(errMsg, "Unknown op:") {
+			return 0, false
+		}
+		payload := stripID(line)
+		out.Write(append(payload, '\n')) //nolint:errcheck
+		if code == "INVALID_REQUEST" {
+			return 2, true
+		}
+		return 1, true
+	}
 	// Drop the frame id, keep everything else byte-for-byte in order.
 	payload := stripID(line)
 	out.Write(append(payload, '\n')) //nolint:errcheck
-	if ok {
-		return 0, true
-	}
-	var code string
-	_ = json.Unmarshal(m["code"], &code)
-	if code == "INVALID_REQUEST" {
-		return 2, true
-	}
-	return 1, true
+	return 0, true
 }
 
 // stripID removes the leading `"id":<v>,` that the daemon always writes first.

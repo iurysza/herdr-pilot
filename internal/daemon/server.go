@@ -557,6 +557,28 @@ func (s *Server) route(op string, p params, t0 time.Time) (any, error) {
 		}
 		return res, nil
 
+	case "inspect-session", "inspectSession":
+		s.lastQuery.Store(nowMs())
+		id := p.str("id")
+		if id == "" {
+			id = p.str("sessionId")
+		}
+		res, err := query.InspectSession(s.rdb, query.InspectOpts{
+			ID:           id,
+			Project:      p.str("project"),
+			Harness:      p.str("harness"),
+			Limit:        p.numPresent("limit"),
+			MaxBytes:     p.numPresent("maxBytes"),
+			MaxTurnBytes: p.numPresent("maxTurnBytes"),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if e, ok := res.(*query.InspectError); ok {
+			return nil, reqErr{e.Code, e.Error}
+		}
+		return res, nil
+
 	case "facets":
 		s.lastQuery.Store(nowMs())
 		f, err := p.filter("demote")

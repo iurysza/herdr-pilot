@@ -27,11 +27,11 @@ import (
 	"github.com/iurysza/herdr-pilot/internal/tags"
 )
 
-const usage = "Usage: pilot-sessions <search|read|list|facets|skill-counts|stats|tag|sync|serve> [flags]\n"
+const usage = "Usage: pilot-sessions <search|read|list|facets|skill-counts|stats|tag|sync|inspect-session|serve> [flags]\n"
 
 var (
 	repeatable = map[string]bool{"exclude-session": true, "tag": true}
-	booleans   = map[string]bool{"group": true, "direct": true, "no-sync": true, "no-daemon": true, "rebuild": true, "all": true, "unlock": true, "detach": true, "stop": true, "status": true, "no-watch": true, "recent-only": true, "no-hc": true}
+	booleans   = map[string]bool{"group": true, "direct": true, "no-sync": true, "no-daemon": true, "rebuild": true, "all": true, "unlock": true, "detach": true, "stop": true, "status": true, "no-watch": true, "recent-only": true, "no-hc": true, "json": true}
 )
 
 type args struct {
@@ -181,7 +181,7 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	}
 	cmd := a.pos[0]
 	switch cmd {
-	case "search", "read", "context", "list", "facets", "skill-counts", "stats", "tag", "sync":
+	case "search", "read", "context", "list", "facets", "skill-counts", "stats", "tag", "sync", "inspect-session":
 	case "serve":
 		return runServe(a, stdout)
 	default:
@@ -191,6 +191,9 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	dbPath := or(a.str("db"), defaultDBPath())
 	if code, ok := viaDaemon(cmd, a, dbPath, stdout); ok {
 		return code
+	}
+	if cmd == "inspect-session" {
+		return runInspectSession(a, dbPath, stdout)
 	}
 	code, err := dispatch(cmd, a, dbPath, stdout)
 	if err != nil {
@@ -416,4 +419,54 @@ func containsStr(xs []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// runInspectSession performs a strictly read-only, project-verified, bounded
+// session inspection without creating or mutating the SQLite database.
+func runInspectSession(a args, dbPath string, out io.Writer) int {
+	opts := query.InspectOpts{
+		ID:           a.str("id"),
+		Project:      a.str("project"),
+		Harness:      a.str("harness"),
+		Limit:        a.numPtr("limit"),
+		MaxBytes:     a.numPtr("max-bytes"),
+		MaxTurnBytes: a.numPtr("max-turn-bytes"),
+	}
+	if _, _, _, _, _, _, verr := query.ValidateInspectOpts(opts); verr != nil {
+		emit(out, verr, false) //nolint:errcheck
+		return 2
+	}
+	if dbPath != ":memory:" {
+		if _, err := os.Stat(dbPath); err != nil {
+			if os.IsNotExist(err) {
+				emit(out, &query.InspectError{Code: "NOT_FOUND", Error: "Session index not found"}, false) //nolint:errcheck
+				return 1
+			}
+			emit(out, &query.InspectError{Code: "INTERNAL", Error: err.Error()}, false) //nolint:errcheck
+			return 1
+		}
+	}
+	db, err := schema.OpenReadOnly(dbPath)
+	if err != nil {
+		emit(out, &query.InspectError{Code: "INTERNAL", Error: err.Error()}, false) //nolint:errcheck
+		return 1
+	}
+	defer db.Close()
+
+	res, err := query.InspectSession(db, opts)
+	if err != nil {
+		emit(out, &query.InspectError{Code: "INTERNAL", Error: err.Error()}, false) //nolint:errcheck
+		return 1
+	}
+	if e, ok := res.(*query.InspectError); ok {
+		emit(out, e, false) //nolint:errcheck
+		if e.Code == "INVALID_REQUEST" {
+			return 2
+		}
+		return 1
+	}
+	if err := emit(out, res, false); err != nil {
+		return 1
+	}
+	return 0
 }

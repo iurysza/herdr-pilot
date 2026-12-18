@@ -599,3 +599,70 @@ func TestShutdownIsPromptWithLongIdle(t *testing.T) {
 		t.Fatalf("shutdown took %v", d)
 	}
 }
+
+func TestInspectSessionRPC(t *testing.T) {
+	f := newFixture(t)
+	piFile := f.writePi(t, "--p--", "s1", "uuid-rpc-1", "inspect secret ghp_1234567890abcdefghij1234567890", "<thinking>hidden</thinking>visible reply")
+	s := f.start(t, func(o *Options) { o.NoWatch = true })
+	waitFor(t, 5*time.Second, "backfill", func() bool { return s.Cycles() > 0 && !s.Indexing() })
+
+	// Before tag: FORBIDDEN.
+	line, err := RPC(s.State().Port, s.Token(), "inspect-session", map[string]any{
+		"id": "uuid-rpc-1", "project": "agent-infra", "harness": "pi",
+	}, time.Second)
+	if err != nil {
+		t.Fatalf("rpc: %v", err)
+	}
+	if !strings.Contains(string(line), `"code":"FORBIDDEN"`) {
+		t.Fatalf("expected FORBIDDEN before tag, got %s", line)
+	}
+
+	// Tag via RPC.
+	tagLine, err := RPC(s.State().Port, s.Token(), "tag", map[string]any{
+		"agent": "pi", "id": "uuid-rpc-1", "tag": "project=agent-infra",
+	}, time.Second)
+	if err != nil || !strings.Contains(string(tagLine), `"applied":true`) {
+		t.Fatalf("tag rpc: %v %s", err, tagLine)
+	}
+
+	// Verified inspect-session over daemon RPC.
+	line, err = RPC(s.State().Port, s.Token(), "inspect-session", map[string]any{
+		"id": "uuid-rpc-1", "project": "agent-infra", "harness": "pi",
+	}, time.Second)
+	if err != nil {
+		t.Fatalf("rpc: %v", err)
+	}
+	var resp struct {
+		OK         bool `json:"ok"`
+		CanResume  bool `json:"canResume"`
+		Truncated  bool `json:"truncated"`
+		ResumeArgv []string `json:"resumeArgv"`
+		Messages   []struct {
+			Role string `json:"role"`
+			Text string `json:"text"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, line)
+	}
+	if !resp.OK || !resp.CanResume || resp.Truncated || len(resp.Messages) != 2 {
+		t.Fatalf("unexpected rpc response: %s", line)
+	}
+	if len(resp.ResumeArgv) != 3 || resp.ResumeArgv[0] != "pi" || resp.ResumeArgv[1] != "--session" || resp.ResumeArgv[2] != piFile {
+		t.Fatalf("unexpected resumeArgv: %v", resp.ResumeArgv)
+	}
+	if strings.Contains(string(line), "ghp_1234567890abcdefghij1234567890") || strings.Contains(string(line), "hidden") {
+		t.Fatalf("rpc leaked secret or thinking: %s", line)
+	}
+
+	// Cross-project rejection over daemon RPC.
+	cross, err := RPC(s.State().Port, s.Token(), "inspect-session", map[string]any{
+		"id": "uuid-rpc-1", "project": "other-proj", "harness": "pi",
+	}, time.Second)
+	if err != nil {
+		t.Fatalf("rpc: %v", err)
+	}
+	if !strings.Contains(string(cross), `"code":"FORBIDDEN"`) || strings.Contains(string(cross), "visible reply") {
+		t.Fatalf("cross-project rpc unexpected: %s", cross)
+	}
+}

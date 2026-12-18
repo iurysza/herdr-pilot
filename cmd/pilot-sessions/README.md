@@ -15,7 +15,7 @@ Benchmark (warm daemon, Go vs Node, on a DB copy):
 `node scripts/bench-sessions.mjs --engine go|node --db /tmp/copy.sqlite [--watch]`.
 In-process query bench: `PILOT_BENCH_DB=/tmp/copy.sqlite go test -tags sqlite_fts5 -run x -bench SearchRealDB ./internal/query/`.
 
-Commands: `search`, `read` (`context`), `list`, `facets`, `skill-counts`, `stats`, `tag`, `sync`.
+Commands: `search`, `read` (`context`), `list`, `facets`, `skill-counts`, `stats`, `tag`, `sync`, `inspect-session`.
 Exit codes: `0` ok, `1` runtime error or session not found, `2` usage or invalid request.
 
 ## Parity with Node
@@ -86,3 +86,15 @@ pilot-sessions sync [--agent all|pi|claude|codex|cursor|agy|opencode]
 - Parallel discovery + bounded worker-pool extraction + single-writer 25-session chunked transactions (`PRAGMA shrink_memory` after full backfill).
 - Ingests `tags.jsonl` (session-keyed via `(agent, id)` and terminal-keyed via live `hc` or unambiguous `(cwd, created_at)` window) and harvests non-internal `hc` labels (skipping `herdr.*`, `where`, and `*.session*` pointer keys).
 - `sync --terminal <t>` performs a fast targeted sync for one terminal (`hc get <t> --json`, indexes its transcript if dirty/missing, harvests its labels and matching ledger rows) designed for `proj close` right before `hc rm`.
+
+### Inspect Session (Project Control Room adapter)
+
+```sh
+pilot-sessions-native inspect-session --id <sessionId> --project <slug> --harness <name> --json \
+  [--limit <n>] [--max-bytes <n>] [--max-turn-bytes <n>] [--db <path>]
+```
+
+- Read-only bounded dialogue extraction and validated resume metadata (`{ok, messages:[{role,text}], truncated, canResume, resumeArgv?, cwd?}`).
+- Fails closed on missing/unsupported harness, unknown or ambiguous `(harness, id)`, missing `session_tags` `project=<slug>`, cross-project mismatch, or multiple conflicting `project` tags. Never trusts `sessions.project` or `cwd` alone.
+- Excludes non-dialogue roles, strips reasoning/tool markup blocks, redacts secrets/tokens/keys, and bounds returned UTF-8 bytes.
+- Never executes anything; `resumeArgv` is built only from the hardcoded harness allowlist with validated session IDs and existing regular file paths.
