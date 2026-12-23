@@ -27,8 +27,12 @@ _Avoid_: driver, backend, plugin
 Starting a fresh agent session that continues the focused one, in the same or another harness, from a redacted transcript artifact plus a capped launch prompt. Opens in a split or a new tab.
 _Avoid_: fork, clone, resume (resume reopens the same session)
 
+**Agent tag**:
+The text that points a prompt at another open Herdr agent: `@<sidebar name> - <address> `, plus inline `hc` commands on harnesses other than Pi and the shell. `pi-extensions` parses the same format, so change both together.
+_Avoid_: mention, link
+
 **Chord**:
-A single-key shortcut in the Pilot overlay (`k`, `c`, `r`, `a`, `p`, `y`, `w`, `s`) that triggers an action or enters a sub-view without conflicting with reserved navigation keys (`h`, `j`, `l`).
+A single-key shortcut in the Pilot overlay (`k`, `c`, `m`, `t`, `r`, `a`, `p`, `y`, `w`, `s`) that triggers an action or enters a sub-view without conflicting with reserved navigation keys (`h`, `j`, `l`).
 _Avoid_: macro, hotkey
 
 **Host key route**:

@@ -23,6 +23,7 @@ import {
   closeOverlay,
   props,
   nextCommand,
+  shared,
 } from "herdr";
 import {
   AGENTS,
@@ -34,6 +35,7 @@ import {
   buildFastSendWarmupExec,
   buildHomeSections,
   buildSequentialSendExec,
+  collectAgentEntries,
   createUtf8StreamDecoder,
   cycleThinking,
   emptyStateRows,
@@ -54,8 +56,10 @@ import {
   THINKING_SHORTCUTS,
   categoriesForSkills,
   detectAgent,
+  filterAgentEntries,
   filterSkills,
   flattenSections,
+  formatAgentTag,
   formatRelativeAge,
   HANDOFF_TARGETS,
   menuChordHit,
@@ -74,6 +78,8 @@ const SKILL_STATS_DOCS_URL = "https://github.com/iurysza/herdr-pilot/blob/main/a
 const SKILL_ROW_H = 34;
 const SKILL_LIST_H = 376;
 const SESSION_BODY_H = 384;
+const AGENT_ROW_H = 46;
+const AGENT_LIST_H = 408;
 const DETAIL_VIEW_H = 460;
 const CACHE_TTL_MS = 15000;
 let sessionsCmdCache = null; // Promise<[cmd, leadingArgs]>
@@ -113,6 +119,20 @@ const PILOT_SEARCH_KEYS = [
   { keystroke: "escape", action: "pilot_back", context: "PilotSearch" },
   { keystroke: "escape", action: "pilot_back", context: "PilotDetail" },
 ];
+
+// The agent picker's own context: every key here has one action, so none falls through to the Input's binding for it
+// (Cmd+Enter would submit the input, Ctrl+K would delete to the end of the line).
+const PILOT_AGENT_KEYS = [
+  ["escape", "pilot_back"],
+  ["cmd-enter", "pilot_agent_send"],
+  ["shift-enter", "pilot_agent_insert"],
+  ["ctrl-n", "pilot_agent_next"],
+  ["ctrl-j", "pilot_agent_next"],
+  ["ctrl-p", "pilot_agent_prev"],
+  ["ctrl-k", "pilot_agent_prev"],
+  ["tab", "pilot_agent_next"],
+  ["shift-tab", "pilot_agent_prev"],
+].flatMap(([keystroke, action]) => ["PilotAgents > Input", "PilotAgents"].map((context) => ({ keystroke, action, context })));
 
 const HARNESS_ICONS = {
   agy: { icon: "icons/antigravity.svg", tint: false },
@@ -215,7 +235,7 @@ export default class Pilot extends View {
     this.menuFocus = cx.focus_handle();
     this.detailFocus = cx.focus_handle();
     this.detailScroll = ScrollHandle.new();
-    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions" | "handoff" | "models"
+    this.mode = "menu"; // "menu" | "picker" | "skill-detail" | "sessions" | "handoff" | "models" | "agents"
     this.modelRoster = null;
     this.modelLoading = false;
     this.modelError = null;
@@ -308,6 +328,12 @@ export default class Pilot extends View {
       program: agentEntry?.program ?? paneEntry?.program ?? termEntry?.program ?? null,
     };
 
+    // Taken again on entering the picker; here it feeds the home row's count.
+    this.agentEntries = this.snapshotAgents();
+    this.agentQuery = "";
+    this.agentIndex = 0;
+    this.agentScrollTop = 0;
+
     const cached = skillCache().get(`${this.target.agent}:${this.target.cwd}`);
     this.skills = cached ? cached.skills : [];
     this.loadingSkills = !cached;
@@ -340,12 +366,23 @@ export default class Pilot extends View {
       this.activateCurrentSessionRow("tab", cx);
     });
 
+    this.agentInput = InputState.new({ placeholder: "Search agents by name, ID, project, branch or parent…" });
+    this.agentInput.on("change", (_e, cx) => {
+      this.agentQuery = this.agentInput.value();
+      this.agentIndex = 0;
+      this.agentScrollTop = 0;
+      cx.notify();
+    });
+    this.agentInput.on("submit", (_e, cx) => {
+      this.tagCurrentAgent(cx);
+    });
+
     this.handoffInput = InputState.new({ placeholder: "Goal for the next session (optional)…" });
     this.handoffInput.on("submit", (_e, cx) => {
       this.launchHandoff(this.handoffPlacement, cx);
     });
 
-    cx.bind_keys(PILOT_SEARCH_KEYS);
+    cx.bind_keys([...PILOT_SEARCH_KEYS, ...PILOT_AGENT_KEYS]);
     this.menuFocus.focus();
 
     if (!checking()) {
@@ -362,6 +399,7 @@ export default class Pilot extends View {
           if (cmd === "back") this.goBack(cx);
           else if (cmd === "tab-next") this.stepTab(1, cx);
           else if (cmd === "tab-prev") this.stepTab(-1, cx);
+          else if (cmd === "agents" || cmd === "tag-agent") this.enterAgents(cx);
         }
       });
     }
@@ -716,6 +754,7 @@ export default class Pilot extends View {
     return flattenSections(
       buildHomeSections(this.target.agent, {
         skillCount: this.skills.length,
+        agentCount: this.agentEntries.length,
         machine: this.target.machine,
       }),
     );
@@ -1117,7 +1156,7 @@ export default class Pilot extends View {
       this.leavePicker(cx);
       return;
     }
-    if (this.mode === "picker" || this.mode === "handoff" || this.mode === "models") {
+    if (this.mode === "picker" || this.mode === "handoff" || this.mode === "models" || this.mode === "agents") {
       this.leavePicker(cx);
       return;
     }
@@ -1153,6 +1192,215 @@ export default class Pilot extends View {
       this.cycleHandoffTarget(delta, cx);
       this.handoffInput.focus();
     }
+  }
+
+  // ---- Tag agent ----
+  // A snapshot, not a live read: rows must not move under the cursor between looking and pressing Enter.
+  snapshotAgents() {
+    return collectAgentEntries(
+      { agents: agents(), terminals: terminals(), panes: panes(), spaces: spaces() },
+      {
+        self: this.target.terminal,
+        chiefAlias: shared("t3.settings")?.chiefAlias ?? "",
+        sessionTitles: globalThis.t3SessionTitles?.byAddress ?? null,
+      },
+    );
+  }
+
+  enterAgents(cx) {
+    this.mode = "agents";
+    this.agentEntries = this.snapshotAgents();
+    this.agentQuery = "";
+    this.agentIndex = 0;
+    this.agentScrollTop = 0;
+    this.agentInput.set_value("");
+    this.agentInput.focus();
+    cx.notify();
+  }
+
+  moveAgent(delta, cx) {
+    const count = filterAgentEntries(this.agentEntries, this.agentQuery).length;
+    if (!count) return;
+    this.agentIndex = (this.agentIndex + delta + count) % count;
+    const rowTop = this.agentIndex * AGENT_ROW_H;
+    if (rowTop < this.agentScrollTop) this.agentScrollTop = rowTop;
+    else if (rowTop + AGENT_ROW_H > this.agentScrollTop + AGENT_LIST_H) this.agentScrollTop = rowTop + AGENT_ROW_H - AGENT_LIST_H;
+    cx.notify();
+  }
+
+  // Insert the selected agent's tag at the cursor, keeping any draft; `submit` also presses Enter.
+  tagCurrentAgent(cx, { submit = false } = {}) {
+    const entry = filterAgentEntries(this.agentEntries, this.agentQuery)[this.agentIndex];
+    if (!entry) return;
+    const text = formatAgentTag(entry, this.target.agent);
+    if (submit) this.sendText(text, { prepend: false });
+    else this.stageText(text, cx, { prepend: false, cursorEnd: false });
+  }
+
+  // Keys without an action in PILOT_AGENT_KEYS. Plain Enter arrives as the input's submit event.
+  handleAgentKey(e, cx) {
+    if (e.key === "down" || e.key === "up") {
+      cx.stop_propagation();
+      this.moveAgent(e.key === "down" ? 1 : -1, cx);
+      return;
+    }
+    if (e.modifiers.control && e.key === "h" && !this.agentQuery) {
+      cx.stop_propagation();
+      this.goBack(cx);
+    }
+  }
+
+  renderAgentRow(t, entry, index, top) {
+    const active = index === this.agentIndex;
+    const badges = [
+      ...(entry.role === "agent" ? [] : [{ chief: "Chief", lead: "Lead", subagent: "subagent" }[entry.role]]),
+      ...(entry.isSelf ? ["current"] : []),
+    ];
+    const places = [entry.project, entry.spaceName].filter(Boolean);
+    const samePlace = places.length === 2 && places[0].toLowerCase().replace(/[^a-z0-9]+/g, " ") === places[1].toLowerCase().replace(/[^a-z0-9]+/g, " ");
+    const checkout = [...new Set([entry.worktree, entry.branch].filter(Boolean))];
+    const detail = [
+      ...(entry.parentName ? [`↳ ${entry.parentName}`] : []),
+      samePlace ? entry.spaceName : places.join(" / "),
+      ...(checkout.length ? checkout : [baseName(entry.cwd)]),
+    ].filter(Boolean).join("  ·  ");
+
+    return h_flex()
+      .id(`agent-row-${entry.address}`)
+      .absolute()
+      .left(8)
+      .right(8)
+      .top(top)
+      .h(AGENT_ROW_H - 2)
+      .px(10)
+      .gap(10)
+      .rounded(6)
+      .items_center()
+      .cursor_pointer()
+      .when(active, (el) => el.bg(t.selected))
+      .on_hover((over, cx) => {
+        if (over && this.agentIndex !== index) {
+          this.agentIndex = index;
+          cx.notify();
+        }
+      })
+      .on_click((_e, cx) => {
+        this.agentIndex = index;
+        this.tagCurrentAgent(cx);
+      })
+      .child(div().size(7).flex_none().rounded_full().bg(t[entry.status] ?? t.dim))
+      .child(renderHarnessMark(entry.program, entry.agentId, 16, active ? t.foreground : t.muted))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .child(
+            h_flex()
+              .gap(7)
+              .min_w(0)
+              .items_center()
+              .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(entry.name))
+              .child(mono(div().flex_none().text_size(10.5).text_color(t.dim).child(entry.address)))
+              .children(
+                badges.map((label) =>
+                  div()
+                    .px(5)
+                    .flex_none()
+                    .rounded(4)
+                    .bg(alpha(label === "current" ? t.accent : t.foreground, label === "current" ? "20" : "0c"))
+                    .text_size(9.5)
+                    .line_height("15px")
+                    .font_medium()
+                    .text_color(label === "current" ? t.accent : t.muted)
+                    .child(label),
+                ),
+              ),
+          )
+          .child(div().min_w(0).truncate().text_size(11).line_height("16px").text_color(t.dim).child(detail)),
+      );
+  }
+
+  renderAgentsBody(t) {
+    const list = filterAgentEntries(this.agentEntries, this.agentQuery);
+    const maxTop = Math.max(0, list.length * AGENT_ROW_H - AGENT_LIST_H);
+    const top = Math.max(0, Math.min(this.agentScrollTop, maxTop));
+    this.agentScrollTop = top;
+    const first = Math.floor(top / AGENT_ROW_H);
+    const end = Math.min(list.length, Math.ceil((top + AGENT_LIST_H) / AGENT_ROW_H));
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .key_context("PilotAgents")
+      .on_action("pilot_back", (_e, cx) => {
+        cx.stop_propagation();
+        this.goBack(cx);
+      })
+      .on_action("pilot_agent_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.moveAgent(1, cx);
+      })
+      .on_action("pilot_agent_prev", (_e, cx) => {
+        cx.stop_propagation();
+        this.moveAgent(-1, cx);
+      })
+      .on_action("pilot_agent_insert", (_e, cx) => {
+        cx.stop_propagation();
+        this.tagCurrentAgent(cx);
+      })
+      .on_action("pilot_agent_send", (_e, cx) => {
+        cx.stop_propagation();
+        this.tagCurrentAgent(cx, { submit: true });
+      })
+      .on_key_down((e, cx) => this.handleAgentKey(e, cx))
+      .child(
+        h_flex()
+          .h(40)
+          .px(14)
+          .gap(8)
+          .flex_none()
+          .items_center()
+          .border_b(1)
+          .border_color(alpha(t.foreground, "10"))
+          .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
+          .child(Input.new(this.agentInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(
+            div()
+              .flex_none()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(this.agentQuery.trim() ? `${list.length} of ${this.agentEntries.length}` : `${list.length} open`),
+          ),
+      )
+      .child(
+        list.length
+          ? div()
+              .id("agent-list")
+              .w_full()
+              .h(AGENT_LIST_H)
+              .my(4)
+              .flex_none()
+              .relative()
+              .overflow_hidden()
+              .on_scroll_wheel((e, cx) => {
+                cx.stop_propagation();
+                const zoom = Number(settings()?.zoom) || 1;
+                const next = Math.max(0, Math.min(this.agentScrollTop - e.delta.y / zoom, maxTop));
+                if (next !== this.agentScrollTop) {
+                  this.agentScrollTop = next;
+                  cx.notify();
+                }
+              })
+              .children(list.slice(first, end).map((entry, i) => this.renderAgentRow(t, entry, first + i, (first + i) * AGENT_ROW_H - top)))
+          : v_flex()
+              .h(AGENT_LIST_H)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .text_size(12)
+              .text_color(t.dim)
+              .child(this.agentEntries.length ? "No matching agents" : "No open agents"),
+      );
   }
 
   // ---- Model picker ----
@@ -1595,6 +1843,10 @@ export default class Pilot extends View {
     }
     if (item.kind === "models") {
       this.enterModels(cx);
+      return;
+    }
+    if (item.kind === "agents") {
+      this.enterAgents(cx);
       return;
     }
     if (item.kind === "group") {
@@ -2233,6 +2485,8 @@ export default class Pilot extends View {
     } else if (this.mode === "models") {
       parts.push("Model");
       if (this.modelRoster?.note) parts.push(this.modelRoster.note);
+    } else if (this.mode === "agents") {
+      parts.push("Tag agent");
     } else {
       for (const g of this.groupStack) parts.push(g.label);
     }
@@ -2345,7 +2599,7 @@ export default class Pilot extends View {
               .child(row.title.toUpperCase());
           }
           const active = idx === lit;
-          const hasSub = row.kind === "group" || row.kind === "picker" || row.kind === "sessions";
+          const hasSub = row.kind === "group" || row.kind === "picker" || row.kind === "sessions" || row.kind === "agents";
           return h_flex()
             .id(`menu-row-${this.groupStack.length}-${row.key}-${idx}`)
             .h(31)
@@ -4688,6 +4942,13 @@ export default class Pilot extends View {
               ...((this.modelRoster?.levels ?? []).length ? [["← →", "thinking"], ["o i l m h x a", "set"]] : []),
               ["esc", "back"],
             ]
+        : this.mode === "agents"
+          ? [
+              ["↑ ↓", "move"],
+              ["↵", "insert"],
+              ["⌘ ↵", "insert & send"],
+              ["esc", "back"],
+            ]
         : this.mode === "sessions"
           ? this.sessionViewMode === "filters"
             ? [
@@ -4784,6 +5045,8 @@ export default class Pilot extends View {
               ? this.renderSessionsBody(t)
               : this.mode === "handoff"
                 ? this.renderHandoffBody(t)
+              : this.mode === "agents"
+                ? this.renderAgentsBody(t)
                 : this.renderPickerBody(t),
       )
       .child(this.renderFooter(t));

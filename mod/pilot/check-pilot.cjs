@@ -1314,6 +1314,135 @@ async function main() {
     assert.equal(model.decodeUtf8Bytes(new Uint8Array([0x41, 0xff, 0x42])), "A\ufffdB", "invalid bytes become U+FFFD");
   });
 
+  // ---- Tag agent ----
+  const prog = (key, name) => ({ key, name, agent: !["shell", "node"].includes(key), icon: null });
+  const PI = prog("pi", "Pi"), CLAUDE = prog("claude", "Claude Code"), CODEX = prog("codex", "Codex"), SHELL = prog("shell", "zsh");
+  const terminal = (address, extra = {}) => ({ address, state: "live", status: "idle", program: PI, labels: {}, parent: null, cwd: "/w/x", title: "", created_ms: 1, status_ms: 1, ...extra });
+  const tagFixture = () => {
+    const terminals = [
+      terminal("t1", { program: SHELL, status: null, title: "me@host:~" }),
+      terminal("t2", { labels: { "project.role": "lead", project: "agent-infra", "project.title": "Agent Infra" }, cwd: "/w/agent-infra" }),
+      terminal("t3", { parent: "t2", status: "working", name: "ci-under-1min", labels: { project: "agent-infra", "project.role": "worker", "project.title": "Fast CI" }, cwd: "/u/dev/worktrees/agents2/ci-under-1min" }),
+      terminal("t4", { parent: "t2", program: SHELL, status: null }),
+      terminal("t5", { parent: "t4", program: CODEX, name: "nested-review", status: "error" }),
+      terminal("t6", { labels: { "project.role": "chief", "project.title": "Shepherd" } }),
+      terminal("t7", { program: CLAUDE, cwd: "/u/dev/worktrees/herdr/kb-docs-update", title: "✳ Refresh docs", status: "done" }),
+      terminal("t8", { state: "exited", status: "done" }),
+      terminal("t9", { parent: "t8", name: "orphan" }),
+      terminal("jetson-herdr/t4", { program: CODEX, status: null }),
+      terminal("t10", { created_ms: 5, program: CLAUDE, title: "Second in tab", status: "idle" }),
+    ];
+    const inTab = { t1: "tb0", t2: "tb1", t6: "tb2", t7: "tb3", t10: "tb3", "jetson-herdr/t4": "tb4" };
+    const panes = Object.entries(inTab).map(([address, tab]) => ({ pane: `p-${address}`, terminal: address, tab, name: null, cwd: null, branch: address === "t7" ? "docs/kb-refresh" : null }));
+    const tab = (id, name, named = true) => ({ id, name, named });
+    const spaces = [
+      { id: "s1", name: "Agent Infra", tabs: [tab("tb0", "1", false), tab("tb1", "👑 Agent Infra Lead")] },
+      { id: "s2", name: "Shepherd", tabs: [tab("tb2", "Restore TalkTo Delivery")] },
+      { id: "s3", name: "Herdr Extensions", tabs: [tab("tb3", "📚 Knowledge Base")] },
+      { id: "s4", name: "iurysza", tabs: [tab("tb4", "Remote Worker")] },
+    ];
+    return { terminals, panes, spaces, agents: [] };
+  };
+  const collect = (opts) => model.collectAgentEntries(tagFixture(), opts);
+  const byId = (list) => Object.fromEntries(list.map((e) => [e.address, e]));
+
+  test("collectAgentEntries lists live agents with sidebar names and drops shells and finished terminals", () => {
+    const at = byId(collect());
+    assert.deepEqual(Object.keys(at).sort(), ["jetson-herdr/t4", "t10", "t2", "t3", "t5", "t6", "t7", "t9"]);
+    assert.equal(at.t6.name, "Shepherd");
+    assert.equal(at.t6.role, "chief");
+    assert.equal(byId(collect({ chiefAlias: "HAL" })).t6.name, "HAL");
+    assert.equal(at.t2.name, "Agent Infra", "a Lead goes by its project");
+    assert.equal(at.t2.role, "lead");
+    assert.equal(at.t7.name, "Knowledge Base", "tab name without its emoji");
+    assert.equal(at.t7.worktree, "kb-docs-update");
+    assert.equal(at.t7.branch, "docs/kb-refresh");
+    assert.equal(at.t10.name, "Second in tab", "a later agent in the tab keeps its own title");
+    assert.equal(at["jetson-herdr/t4"].name, "Remote Worker");
+    assert.equal(at["jetson-herdr/t4"].agentId, "codex");
+  });
+
+  test("collectAgentEntries nests pane-less sub-agents, through shells, and drops dead parents", () => {
+    const at = byId(collect());
+    assert.deepEqual([at.t3.name, at.t3.role, at.t3.parentAddress, at.t3.parentName, at.t3.spaceName], ["Fast CI", "subagent", "t2", "Agent Infra", "Agent Infra"]);
+    assert.deepEqual([at.t5.name, at.t5.parentAddress, at.t5.status], ["nested-review", "t2", "blocked"]);
+    assert.deepEqual([at.t9.role, at.t9.name], ["agent", "orphan"]);
+    const [bridge] = model.collectAgentEntries({ terminals: [terminal("t1", { name: "grokbot-bridge", title: "pi | grokbot-task-1", cwd: "/w/grokbot-bridge" })] });
+    assert.equal(bridge.name, "grokbot-bridge", "pane-less top-level agent goes by its own name");
+    const loop = model.collectAgentEntries({ terminals: [terminal("t1", { parent: "t2" }), terminal("t2", { parent: "t1" })] });
+    assert.equal(loop.length, 2, "a parent loop terminates and loses nobody");
+  });
+
+  test("collectAgentEntries orders Chief, urgent groups with their sub-agents, then self", () => {
+    const list = collect({ self: "t7" });
+    assert.deepEqual(list.slice(0, 4).map((e) => e.address), ["t6", "t2", "t3", "t5"]);
+    assert.equal(list[1].status, "blocked", "a stuck sub-agent marks its parent");
+    assert.equal(list.at(-1).address, "t7");
+    assert.deepEqual(list.filter((e) => e.isSelf).map((e) => e.address), ["t7"]);
+  });
+
+  test("collectAgentEntries follows sidebar name precedence and skips untelling titles", () => {
+    const one = (k, { tabName = null, pane = {}, opts } = {}) => model.collectAgentEntries({
+      terminals: [terminal("t1", k)],
+      panes: [{ pane: "p", terminal: "t1", tab: "tb", name: null, ...pane }],
+      spaces: [{ id: "s", name: "Space", tabs: [{ id: "tb", name: tabName ?? "1", named: Boolean(tabName) }] }],
+    }, opts)[0].name;
+    assert.equal(one({ labels: { "pi.session": "Pi name", "smart-rename.pane": "Smart" } }, { tabName: "Tab", pane: { name: "Smart" } }), "Smart");
+    assert.equal(one({ labels: { "pi.session": "Pi name" } }, { tabName: "Tab", pane: { name: "Typed" } }), "Pi name");
+    assert.equal(one({}, { tabName: "Tab", pane: { name: "Typed" } }), "Typed");
+    assert.equal(one({ title: "Some work" }, { tabName: "Tab" }), "Tab");
+    assert.equal(one({ title: "π - Fix login - x" }), "Fix login");
+    for (const title of ["pi", "~/dev/x", "me@host:~/dev", "x", "agy --conversation f63b269d", "f63b269d-ce04-4314-8687-2ee15f200000"]) {
+      assert.equal(one({ title }), "Pi", title);
+    }
+    assert.equal(one({ title: "OC | Old session" }), "Pi", "another harness's leftover title");
+    assert.equal(one({ title: "pi" }, { opts: { sessionTitles: { t1: "Resolved title" } } }), "Resolved title");
+  });
+
+  test("filterAgentEntries searches every sidebar field and needs all words", () => {
+    const list = collect();
+    const ids = (q) => model.filterAgentEntries(list, q).map((e) => e.address);
+    assert.equal(ids("").length, list.length);
+    assert.equal(ids("knowledge")[0], "t7");
+    assert.deepEqual(ids("refresh docs"), ["t7"], "raw title");
+    assert.equal(ids("t3")[0], "t3");
+    assert.deepEqual(ids("jetson-herdr/t4"), ["jetson-herdr/t4"]);
+    assert.equal(ids("t4")[0], "jetson-herdr/t4", "remote id without its machine");
+    assert.deepEqual(ids("herdr extensions knowledge"), ["t7", "t10"], "space, then its tab name");
+    assert.deepEqual(ids("kb-docs"), ["t7"], "worktree");
+    assert.deepEqual(ids("docs/kb"), ["t7"], "branch");
+    assert.deepEqual(ids("agent infra ci"), ["t3"], "parent or project with name");
+    assert.deepEqual(ids("kb t7"), ["t7"], "initials with id");
+    assert.equal(ids("agent infra")[0], "t2", "name match outranks parent match");
+    assert.ok(ids("antigravity").length === 0 && ids("claude-code").includes("t7"), "harness aliases");
+    assert.equal(ids("chief")[0], "t6");
+    assert.deepEqual(ids("@Fast CI"), ["t3"]);
+    assert.deepEqual(ids("knowledge zzz"), []);
+  });
+
+  test("formatAgentTag matches the contract per harness", () => {
+    const e = { name: "Knowledge Base", address: "t336" };
+    assert.equal(model.formatAgentTag(e, "pi"), "@Knowledge Base - t336 ");
+    for (const id of ["claude", "codex", "agy", "cursor", "opencode"]) {
+      assert.equal(model.formatAgentTag(e, id), "@Knowledge Base - t336 [Herdr agent: hc get/read/send/wait t336] ");
+    }
+    assert.equal(model.formatAgentTag(e, "shell"), "@Knowledge Base - t336 ");
+    assert.equal(model.formatAgentTag({ name: "Remote", address: "jetson-herdr/t4" }, "pi"), "@Remote - jetson-herdr/t4 ");
+    assert.equal(model.formatAgentTag({ name: "👑 A\nb\u001b[201~ @c", address: "t1" }, "pi"), "@A b [201~ c - t1 ", "one line, no control characters");
+    assert.equal(model.formatAgentTag({ name: "Cash & `rm` $(x); [y]", address: "t1" }, "shell"), "@Cash rm x y - t1 ");
+    assert.equal(model.formatAgentTag(null, "pi"), "");
+  });
+
+  test("home menu wires t to Tag agent for every harness", () => {
+    for (const id of [...Object.keys(model.AGENTS)]) {
+      const find = model.buildHomeSections(id, { agentCount: 8 }).find((s) => s.title === "Find");
+      const hit = model.menuChordHit(find.items, "t");
+      assert.equal(hit.row.label, "Tag agent");
+      assert.equal(hit.row.kind, "agents");
+      assert.equal(hit.row.description, "8 open agents · search & tag");
+    }
+  });
+
   console.log(`All ${passed} checks passed.`);
 }
 

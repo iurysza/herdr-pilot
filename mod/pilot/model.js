@@ -483,7 +483,7 @@ export function layoutStrip(widths, activeIndex, viewportW, gap = 6) {
 }
 
 // Home chord menu definition.
-export function buildHomeSections(agentId, { skillCount = 0, machine = null } = {}) {
+export function buildHomeSections(agentId, { skillCount = 0, agentCount = 0, machine = null } = {}) {
   const adapter = adapterFor(agentId);
   const sess = adapter.session;
   const hasAgent = agentId !== "shell";
@@ -516,6 +516,12 @@ export function buildHomeSections(agentId, { skillCount = 0, machine = null } = 
               : `switch ${AGENTS[agentId]?.label ?? agentId} model`,
           kind: "models",
           disabled: !hasAgent || !MODEL_HARNESSES[agentId],
+        },
+        {
+          key: "t",
+          label: "Tag agent",
+          description: agentCount ? `${agentCount} open agent${agentCount === 1 ? "" : "s"} · search & tag` : "search & tag an open agent",
+          kind: "agents",
         },
       ],
     },
@@ -2028,4 +2034,292 @@ export function createUtf8StreamDecoder() {
       return rest;
     },
   };
+}
+
+// ---- Tag agent (pure) ----
+// Every open agent under the name Herdr's sidebar gives it. Naming and nesting follow the Inbox mod's
+// name.js, row-model.js and tree.js; the sandbox can't import those, so the rules are ported here.
+
+const AGENT_TITLE_MARKS = { pi: /^π - /u, opencode: /^OC \| / };
+const BARE_COMMANDS = new Set([
+  ...Object.keys(BIN_MAP), "gemini", "aider", "goose", "amp", "droid", "node", "bun", "deno", "python", "python3", "ruby",
+  "zsh", "bash", "sh", "fish", "dash", "ksh", "nu", "pwsh", "env", "npx", "bunx",
+]);
+const TITLE_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const TITLE_OPAQUE_RE = /^(?:[0-9a-f]{8,}|[a-z]{1,6}_[0-9A-Za-z_-]{12,}|[0-9a-f_-]{16,})$/i;
+const TITLE_CLI_RE = /^(?:\S*\/)?[a-z][a-z0-9._-]*\s+(?:--[a-z0-9][a-z0-9_-]*(?:=|\s|$)|-[a-zA-Z](?:\s|$))/;
+const TITLE_ENV_RE = /^[A-Z_][A-Z0-9_]*=\S+\s+/;
+
+const isAgentTerminal = (k) => k?.status != null || Boolean(k?.program?.agent);
+const labelText = (k, key) => (typeof k?.labels?.[key] === "string" ? k.labels[key].trim() : "");
+
+// One line, no control or zero-width characters, no leading emoji or symbols, and no "@" (it would split the tag).
+export function cleanAgentName(raw) {
+  return String(raw ?? "")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}@]+/gu, " ")
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Whether a title names work, rather than a program, path, command line, id, host prompt or folder.
+function isTellingAgentTitle(title, { program, app, address, folder, spaceName }) {
+  if (!title) return false;
+  const low = title.toLowerCase();
+  if ([program?.name, program?.key, app, address].some((x) => x && low === String(x).toLowerCase())) return false;
+  if (title === folder || title === spaceName || BARE_COMMANDS.has(low)) return false;
+  if (/^(?:~\/|\/|\.\.?\/|[a-z]:\\|file:\/\/|https?:\/\/)/i.test(title)) return false;
+  if (!/\s/.test(title) && /[\\/]/.test(title)) return false;
+  if (TITLE_UUID_RE.test(title) || TITLE_OPAQUE_RE.test(title)) return false;
+  if (TITLE_CLI_RE.test(title) || TITLE_ENV_RE.test(title)) return false;
+  return !(BARE_COMMANDS.has(low.split(/\s+/)[0]) && /\s--?[a-z0-9]/i.test(title));
+}
+
+// Checkout folder under a worktrees root: ~/dev/worktrees/<repo>/<name>, or <repo>/.worktrees/<name>.
+export function worktreeName(cwd) {
+  const parts = String(cwd ?? "").split("/").filter(Boolean);
+  const at = parts.findIndex((p) => p === "worktrees" || p === ".worktrees");
+  if (at < 0) return "";
+  const inRepo = parts[at] === ".worktrees" || Boolean(parts[at - 1]?.startsWith("."));
+  return (inRepo ? parts[at + 1] : parts[at + 2] ?? parts[at + 1]) ?? "";
+}
+
+const plainWords = (s) => String(s ?? "").normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+// A Lead's card leads with its project: the space's name, unless its own title is the one that matches the project.
+function leadCardName(title, spaceName, project) {
+  const own = title.replace(/\s+lead$/iu, "").trim();
+  const w = plainWords(own);
+  const same = (s) => {
+    const n = plainWords(s);
+    return Boolean(n) && (n === w || n.startsWith(`${w} `) || w.startsWith(`${n} `));
+  };
+  if (!w || same(spaceName)) return spaceName || own || project;
+  if (project && same(project)) return own;
+  return spaceName || project || own;
+}
+
+const AGENT_STATUS_RANK = { blocked: 0, working: 1, done: 2, idle: 3 };
+
+// Snapshot of every live agent, in picker order: Chief, then the most urgent and most recent agents, each followed by
+// its sub-agents; the terminal being typed into comes last.
+export function collectAgentEntries(
+  { agents = [], terminals = [], panes = [], spaces = [] } = {},
+  { self = null, chiefAlias = "", sessionTitles = null } = {},
+) {
+  const term = new Map(terminals.map((k) => [k.address, k]));
+  const listed = new Map(agents.map((a) => [a.address, a]));
+  const paneOf = new Map(panes.filter((p) => p.terminal).map((p) => [p.terminal, p]));
+  const tabs = new Map(spaces.flatMap((s) => (s.tabs ?? []).map((tab) => [tab.id, { tab, space: s }])));
+
+  // An agent Herdr lists whose terminal hasn't loaded yet (a remote machine) still counts.
+  const live = [
+    ...terminals.filter((k) => k.state === "live" && isAgentTerminal(k)),
+    ...agents.filter((a) => !term.has(a.address)).map((a) => ({ ...a, state: "live", labels: {} })),
+  ];
+
+  // Nearest live agent above it, through any live shells between.
+  const parentOf = (address) => {
+    const seen = new Set([address]);
+    let up = term.get(address)?.parent;
+    while (up && !seen.has(up)) {
+      const k = term.get(up);
+      if (k?.state !== "live") return null;
+      if (isAgentTerminal(k)) return up;
+      seen.add(up);
+      up = k.parent;
+    }
+    return null;
+  };
+  const parents = new Map(live.map((k) => [k.address, parentOf(k.address)]));
+
+  // Oldest first: a named tab names only its oldest top-level agent.
+  const tabIdOf = (address) => listed.get(address)?.tab ?? paneOf.get(address)?.tab ?? null;
+  const tabOwner = new Map();
+  for (const k of live) {
+    const id = tabIdOf(k.address);
+    if (!id || parents.get(k.address)) continue;
+    const cur = tabOwner.get(id);
+    if (!cur || (k.created_ms ?? Infinity) < (cur.created_ms ?? Infinity)) tabOwner.set(id, k);
+  }
+
+  const wordOf = (k) => {
+    if (k.status === "error") return "blocked";
+    const a = listed.get(k.address);
+    const word = a?.status ?? k.status ?? "idle";
+    // Herdr's agents() turns a read "done" into "idle"; a pane-less sub-agent isn't in it, so read the seen label.
+    if (!a && word === "done" && Number(k.labels?.["herdr.seen"]) >= k.turn) return "idle";
+    return word in AGENT_STATUS_RANK ? word : "idle";
+  };
+
+  const entries = live.map((k, order) => {
+    const { address } = k;
+    const a = listed.get(address);
+    const pane = paneOf.get(address);
+    const parentAddress = parents.get(address);
+    const program = a?.program ?? k.program ?? null;
+    const app = a?.app ?? k.report?.app ?? null;
+    const cwd = pane?.cwd || k.foreground?.cwd || k.cwd || "";
+
+    // A sub-agent without a pane lives where its nearest placed ancestor does.
+    let place = null;
+    for (let at = address, seen = new Set(); at && !seen.has(at) && !place; at = parents.get(at)) {
+      seen.add(at);
+      place = tabs.get(tabIdOf(at)) ?? null;
+    }
+    const spaceName = cleanAgentName(a?.space_name ?? place?.space.name ?? labelText(k, "where").split(" / ")[0]);
+    const project = labelText(k, "project");
+    const projectTitle = cleanAgentName(labelText(k, "project.title"));
+    const roleLabel = labelText(k, "project.role");
+    const role = roleLabel === "chief" && !project ? "chief" : roleLabel === "lead" ? "lead" : parentAddress ? "subagent" : "agent";
+
+    const ctx = { program, app, address, folder: baseName(cwd), spaceName };
+    const rawTitle = String(a?.title ?? k.title ?? "");
+    const telling = (raw) => {
+      const s = cleanAgentName(raw);
+      // "@" marks a shell's user@host prompt, which cleaning would hide.
+      return !String(raw ?? "").includes("@") && isTellingAgentTitle(s, ctx) ? s : "";
+    };
+    // Another program's title mark means the title was left behind by it.
+    const key = program?.key;
+    const stale = Object.entries(AGENT_TITLE_MARKS).some(([id, re]) => id !== key && re.test(rawTitle));
+    let ownTitle = stale ? "" : rawTitle.replace(AGENT_TITLE_MARKS[key] ?? "", "");
+    if (key === "pi" && ctx.folder && ownTitle.endsWith(` - ${ctx.folder}`)) ownTitle = ownTitle.slice(0, -ctx.folder.length - 3);
+
+    const topLevelName = () => {
+      const paneRaw = a?.pane_name ?? pane?.name;
+      const paneName = telling(paneRaw);
+      if (paneName && cleanAgentName(labelText(k, "smart-rename.pane")) === cleanAgentName(paneRaw)) return paneName;
+      const session = labelText(k, "pi.session");
+      if (key === "pi" && session && !session.startsWith("/")) return cleanAgentName(session);
+      const tab = tabs.get(tabIdOf(address))?.tab;
+      const tabName = tab?.named ? cleanAgentName(tab.name) : "";
+      if (paneName) return paneName;
+      if (tabName && tabOwner.get(tab.id) === k) return tabName;
+      // Without a pane it has no sidebar row; the name it was started with beats a generated title.
+      if (!a && !pane && !projectTitle && cleanAgentName(k.name)) return cleanAgentName(k.name);
+      return projectTitle || telling(ownTitle) || telling(k.name) || telling(sessionTitles?.[address]) || tabName;
+    };
+
+    const fallback = cleanAgentName(program?.name) || address;
+    let name;
+    if (role === "chief") name = cleanAgentName(chiefAlias) || projectTitle || "Shepherd";
+    else if (role === "subagent") name = projectTitle || cleanAgentName(k.name) || cleanAgentName(k.template) || fallback;
+    else name = topLevelName();
+    if (role === "lead") name = leadCardName(name, spaceName, project);
+
+    return {
+      name: cleanAgentName(name) || fallback,
+      address,
+      title: rawTitle.trim(),
+      tabName: cleanAgentName(place?.tab.named ? place.tab.name : ""),
+      spaceName,
+      project,
+      worktree: worktreeName(cwd),
+      branch: pane?.branch ?? "",
+      role,
+      parentAddress: role === "subagent" ? parentAddress : null,
+      parentName: "",
+      program,
+      agentId: APP_MAP[key] ?? APP_MAP[String(app ?? "").toLowerCase()] ?? detectAgent(k, a ?? null),
+      status: wordOf(k),
+      cwd,
+      isSelf: address === self,
+      at: a?.since ?? k.status_ms ?? k.created_ms ?? 0,
+      order,
+    };
+  });
+
+  const byAddress = new Map(entries.map((e) => [e.address, e]));
+  const kids = new Map();
+  const roots = [];
+  for (const e of entries) {
+    e.parentName = byAddress.get(e.parentAddress)?.name ?? "";
+    if (!e.parentAddress) { roots.push(e); continue; }
+    kids.set(e.parentAddress, [...(kids.get(e.parentAddress) ?? []), e]);
+  }
+  const groupOf = (e, seen = new Set()) => {
+    if (seen.has(e.address)) return [];
+    seen.add(e.address);
+    return [e, ...(kids.get(e.address) ?? []).flatMap((kid) => groupOf(kid, seen))];
+  };
+  const groups = roots.map((root) => {
+    const members = groupOf(root);
+    const words = members.slice(1).map((e) => e.status);
+    // As the sidebar's card: stuck anywhere under it needs the person; waiting on working sub-agents is working.
+    if (words.includes("blocked")) root.status = "blocked";
+    else if (root.status === "idle" && words.includes("working")) root.status = "working";
+    return { root, members, at: Math.max(...members.map((e) => e.at)) };
+  });
+  groups.sort((x, y) =>
+    Number(y.root.role === "chief") - Number(x.root.role === "chief")
+    || AGENT_STATUS_RANK[x.root.status] - AGENT_STATUS_RANK[y.root.status]
+    || y.at - x.at
+    || x.root.order - y.root.order);
+  const ordered = groups.flatMap((g) => g.members);
+  // Parents that point at each other have no root; keep them rather than lose them.
+  const placed = new Set(ordered);
+  const all = [...ordered, ...entries.filter((e) => !placed.has(e))];
+  return [...all.filter((e) => !e.isSelf), ...all.filter((e) => e.isSelf)].map(({ at: _at, order: _order, ...e }) => e);
+}
+
+const searchText = (s) => String(s ?? "").normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase();
+
+function agentTokenScore(token, name, address, hay) {
+  if (address === token || address.endsWith(`/${token}`)) return 1000;
+  if (name === token) return 900;
+  if (name.startsWith(token)) return 800;
+  if (address.startsWith(token) || address.includes(`/${token}`)) return 700;
+  const words = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  if (words.some((w) => w.startsWith(token))) return 600;
+  if (name.includes(token)) return 500;
+  if (token.length >= 2 && words.map((w) => w[0]).join("").startsWith(token)) return 400; // "kb" -> Knowledge Base
+  if (hay.includes(token)) return 200;
+  // Skipped letters, on the name only and from a word's start, so short queries stay precise.
+  if (token.length < 3) return 0;
+  return words.some((_w, i) => {
+    let at = 0;
+    const rest = words.slice(i).join("");
+    return rest[0] === token[0] && [...token].every((ch) => (at = rest.indexOf(ch, at) + 1) > 0);
+  }) ? 50 : 0;
+}
+
+// Every word must match somewhere in what the sidebar shows; name and Herdr id matches rank first.
+export function filterAgentEntries(entries, query = "") {
+  const q = searchText(query).replace(/^[\s@]+/, "").replace(/\s+/g, " ").trim();
+  if (!q) return [...(entries ?? [])];
+  const tokens = q.split(" ");
+  return (entries ?? [])
+    .map((e, i) => {
+      const name = searchText(e.name);
+      const address = searchText(e.address);
+      const aliases = Object.keys(APP_MAP).filter((k) => APP_MAP[k] === e.agentId);
+      const hay = searchText([
+        e.name, e.address, e.title, e.tabName, e.spaceName, e.project, e.worktree, e.branch, baseName(e.cwd),
+        e.parentName, e.parentAddress, e.role, e.agentId, e.program?.name, ...aliases,
+      ].filter(Boolean).join("\n"));
+      const scores = tokens.map((token) => agentTokenScore(token, name, address, hay));
+      if (scores.includes(0)) return null;
+      const phrase = name === q ? 2000 : name.startsWith(q) ? 1000 : name.includes(q) ? 500 : 0;
+      return { e, i, score: phrase + scores.reduce((sum, s) => sum + s, 0) / tokens.length };
+    })
+    .filter(Boolean)
+    .sort((x, y) => y.score - x.score || x.i - y.i)
+    .map(({ e }) => e);
+}
+
+const INLINE_ROUTED = new Set(["claude", "codex", "agy", "cursor", "opencode"]);
+
+// The tag for one agent. Pi's leader-key extension looks the address up itself; the other harnesses carry the
+// `hc` commands inline; a shell gets neither, and none of the characters it would act on.
+export function formatAgentTag(entry, agentId) {
+  if (!entry?.address) return "";
+  const { address } = entry;
+  const clean = cleanAgentName(entry.name) || address;
+  if (INLINE_ROUTED.has(agentId)) {
+    return `@${clean} - ${address} [Herdr agent: hc get/read/send/wait ${address}] `;
+  }
+  if (agentId === "pi") return `@${clean} - ${address} `;
+  const safe = clean.replace(/[^\p{L}\p{N}\p{M} _.,:+=/-]+/gu, " ").replace(/\s+/g, " ").trim() || address;
+  return `@${safe} - ${address} `;
 }
