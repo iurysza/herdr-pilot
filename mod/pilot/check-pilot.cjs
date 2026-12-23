@@ -602,6 +602,18 @@ async function main() {
     assert.equal(model.launchModelFromArgv(["codex"]), null);
   });
 
+  test("model selection: Claude roster keeps both 5.6 workhorses, Fable and Haiku", () => {
+    const { entries } = model.buildModelRoster("claude");
+    assert.deepEqual(entries.map(({ label, model, thinking, tier }) => ({ label, model, thinking, tier })), [
+      { label: "Sonnet 5.6", model: "claude-sonnet-5-6", thinking: "medium", tier: "workhorse" },
+      { label: "Opus 5.6", model: "claude-opus-5-6", thinking: "medium", tier: "workhorse" },
+      { label: "Fable 5.2", model: "claude-fable-5-2", thinking: "medium", tier: "frontier" },
+      { label: "Haiku 5.5", model: "claude-haiku-5-5", thinking: "low", tier: "budget" },
+    ]);
+    assert.deepEqual(model.modelSwitchCommands("claude", entries[0], entries[0].thinking), ["/model claude-sonnet-5-6", "/effort medium"]);
+    assert.deepEqual(model.modelSwitchCommands("claude", entries[1], entries[1].thinking), ["/model claude-opus-5-6", "/effort medium"]);
+  });
+
   test("model selection: per-harness rosters and exact switch commands", () => {
     const pick = (agent, opts = {}) => model.buildModelRoster(agent, opts);
     for (const agent of ["claude", "codex", "agy", "cursor", "opencode"]) {

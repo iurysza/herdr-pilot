@@ -1320,8 +1320,8 @@ export const MODEL_HARNESSES = {
 // Short Pareto rosters. Every id is checked against the installed CLI or the agents2 profile.
 export const HARNESS_ROSTERS = {
   claude: [
-    { label: "Sonnet 5.5", model: "claude-sonnet-5-5", thinking: "medium", tier: "workhorse" },
-    { label: "Opus 5.5", model: "claude-opus-5-5", thinking: "medium", tier: "workhorse" },
+    { label: "Sonnet 5.6", model: "claude-sonnet-5-6", thinking: "medium", tier: "workhorse" },
+    { label: "Opus 5.6", model: "claude-opus-5-6", thinking: "medium", tier: "workhorse" },
     { label: "Fable 5.2", model: "claude-fable-5-2", thinking: "medium", tier: "frontier" },
     { label: "Haiku 5.5", model: "claude-haiku-5-5", thinking: "low", tier: "budget" },
   ],
@@ -1346,7 +1346,7 @@ export const HARNESS_ROSTERS = {
   ],
 };
 
-// `claude-code/claude-sonnet-5-5:medium` → { provider, model, thinking }. Only a known level counts as a suffix.
+// `claude-code/claude-sonnet-5-6:medium` → { provider, model, thinking }. Only a known level counts as a suffix.
 export function parseModelRef(ref) {
   const raw = String(ref ?? "").trim();
   if (!raw) return null;
