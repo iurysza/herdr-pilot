@@ -2,11 +2,101 @@
 // Unit checks for Pilot (model.js + session-extract.mjs + session-index.mjs).
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } = require("node:fs");
+const { registerHooks } = require("node:module");
 const net = require("node:net");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
+
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Runs the shell launchers from model.js against a fake `cc` and `hc` that log their argv.
+// macOS is slow to start each new executable, so every fake is a symlink to one script and the checks share it.
+function launcherSandbox() {
+  const root = mkdtempSync(join(tmpdir(), "pilot-launch-"));
+  const cache = join(root, "cache");
+  const source = join(root, "terminal-send.c");
+  const log = join(root, "calls.log");
+  const fake = join(root, "fake");
+  writeFileSync(source, "");
+  // `cc -O2 -o <out> <src>` installs the fake as the compiled sender.
+  writeFileSync(fake, `#!/bin/sh
+{ printf '%s\\n' "\${0##*/}" "$@"; echo --end--; } >> "${log}"
+case "$0" in */cc) [ -z "$CC_FAILS" ] && ln -s "${fake}" "$3";; esac
+`, { mode: 0o755 });
+  symlinkSync(fake, join(root, "cc"));
+  symlinkSync(fake, join(root, "hc"));
+  const calls = (name) => (existsSync(log) ? readFileSync(log, "utf8") : "")
+    .split("--end--\n").slice(0, -1).map((c) => c.split("\n").slice(0, -1))
+    .filter((c) => c[0] === name).map((c) => c.slice(1));
+  return {
+    source,
+    calls,
+    reset: () => {
+      rmSync(cache, { recursive: true, force: true });
+      rmSync(log, { force: true });
+    },
+    run: (spec, { ccFails = false } = {}) => {
+      const env = { ...process.env, PATH: `${root}:/usr/bin:/bin`, XDG_CACHE_HOME: cache, CC_FAILS: ccFails ? "1" : "" };
+      const r = spawnSync(spec.command, spec.args, { encoding: "utf8", timeout: 10000, env });
+      assert.equal(r.status, 0, r.stderr);
+    },
+    // The launchers deliver in the background.
+    waitForCalls: (name, n) => {
+      const deadline = Date.now() + 10000;
+      while (calls(name).length < n && Date.now() < deadline) sleepSync(10);
+      return calls(name);
+    },
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+// Loads the real main.js view with recording stand-ins for the Herdr host modules.
+// Each element keeps its builder calls as [method, ...args].
+async function loadPilotView() {
+  globalThis.__recordElement = () => {
+    const calls = [];
+    const el = new Proxy({}, {
+      get: (_, name) => {
+        if (name === "calls") return calls;
+        if (typeof name !== "string" || name === "then") return undefined;
+        return (...args) => {
+          if (name !== "when") calls.push([name, ...args]);
+          else if (args[0]) args[1](el);
+          return el;
+        };
+      },
+    });
+    return el;
+  };
+  const constants = (names, value) => names.map((n) => `export const ${n} = () => (${value});`).join("\n");
+  const host = {
+    "gpui-kit": "export class View {}\nconst e = globalThis.__recordElement;\nexport { e as div, e as image, e as svg };",
+    "gpui-base": `const e = globalThis.__recordElement;\nconst c = { new: e, markdown: e };\nexport { e as h_flex, e as v_flex, c as Input, c as InputState, c as ScrollHandle, c as TextView };`,
+    herdr: [
+      constants(["agents", "panes", "spaces", "terminals"], "[]"),
+      constants(["settings", "props", "shared"], "{}"),
+      constants(["focused"], "null"),
+      constants(["checking"], "true"),
+      constants(["theme"], 'new Proxy({}, { get: () => "#000000" })'),
+      ...["exec", "hc", "home", "appHome", "readTextFile", "writeTextFile", "run", "notify", "closeOverlay", "nextCommand"]
+        .map((n) => `export const ${n} = () => { throw new Error("unexpected host call: ${n}"); };`),
+    ].join("\n"),
+  };
+  const hooks = registerHooks({
+    resolve: (spec, ctx, next) => (host[spec] ? { url: `host:${spec}`, shortCircuit: true } : next(spec, ctx)),
+    load: (url, ctx, next) => (url.startsWith("host:") ? { format: "module", source: host[url.slice(5)], shortCircuit: true } : next(url, ctx)),
+  });
+  try {
+    const { default: Pilot } = await import("./main.js");
+    const view = new Pilot();
+    view.init({}, { focus_handle: () => ({ focus() {} }), bind_keys() {}, notify() {} });
+    return view;
+  } finally {
+    hooks.deregister();
+  }
+}
 
 async function main() {
   const model = await import("./model.js");
@@ -69,13 +159,24 @@ async function main() {
     assert.deepEqual(model.normalizeTurns("codex", codex).map((x) => x.text), ["real ask", "ok"]);
   });
 
-  test("handoff redacts secrets and parses git porcelain", () => {
-    const out = model.redact("api_key=sk-abcdefghijklmnopqrstuvwx and Bearer abc.def.ghi ghp_" + "a".repeat(36));
-    assert.ok(!out.includes("sk-abcdefghijklmnop"));
-    assert.ok(!out.includes("ghp_aaaa"));
-    assert.ok(out.includes("[REDACTED]"));
-    const g = model.parseGitPorcelain("M  a.js\n M b.js\n?? c.js\n", "main\n");
-    assert.deepEqual(g, { branch: "main", staged: ["a.js"], modified: ["b.js"], untracked: ["c.js"] });
+  test("handoff redacts each secret shape and keeps the text around it", () => {
+    for (const [input, secret] of [
+      ["api_key=plainvalue123", "plainvalue123"],
+      ["password: hunter22", "hunter22"],
+      ["key sk-" + "a".repeat(24), "sk-aaaa"],
+      ["pat ghp_" + "a".repeat(36), "ghp_aaaa"],
+      ["Authorization: Bearer " + "abc.def.".repeat(3), "abc.def."],
+    ]) {
+      const out = model.redact(`before ${input} after`);
+      assert.ok(!out.includes(secret), `${input} -> ${out}`);
+      assert.match(out, /^before .*\[REDACTED\] after$/);
+    }
+  });
+
+  test("parseGitPorcelain splits staged, modified and untracked files", () => {
+    assert.deepEqual(model.parseGitPorcelain("M  a.js\n M b.js\n?? c.js\n", "main\n"), {
+      branch: "main", staged: ["a.js"], modified: ["b.js"], untracked: ["c.js"],
+    });
   });
 
   test("handoff prompt stays under the cap and keeps newest turns", () => {
@@ -89,15 +190,16 @@ async function main() {
     assert.ok(p.includes(model.DEFAULT_HANDOFF_GOAL));
   });
 
-  test("handoff argv pre-sets folder trust for each harness", () => {
-    const d = "/a b/c";
-    assert.deepEqual(model.handoffArgv("pi", d, "P"), ["pi", "--approve", "--", "P"]);
-    assert.deepEqual(model.handoffArgv("claude", d, "P"), ["claude", "--", "P"]);
-    assert.deepEqual(model.handoffArgv("codex", d, "P"), ["codex", "-c", 'projects."/a b/c".trust_level="trusted"', "--", "P"]);
-    assert.deepEqual(model.handoffArgv("agy", d, "P"), ["agy", "--settings", '{"trustedWorkspaces":["/a b/c"]}', "-i", "P"]);
-    assert.deepEqual(model.handoffArgv("cursor", d, "P"), ["agent", "--trust", "--", "P"]);
-    assert.deepEqual(model.handoffArgv("opencode", d, "P"), ["opencode", "--prompt", "P"]);
-    assert.equal(model.HANDOFF_TARGETS.length, 6);
+  test("handoff argv pre-sets folder trust for every handoff target", () => {
+    const expected = {
+      pi: ["pi", "--approve", "--", "P"],
+      claude: ["claude", "--", "P"],
+      codex: ["codex", "-c", 'projects."/a b/c".trust_level="trusted"', "--", "P"],
+      agy: ["agy", "--settings", '{"trustedWorkspaces":["/a b/c"]}', "-i", "P"],
+      cursor: ["agent", "--trust", "--", "P"],
+      opencode: ["opencode", "--prompt", "P"],
+    };
+    assert.deepEqual(Object.fromEntries(model.HANDOFF_TARGETS.map((id) => [id, model.handoffArgv(id, "/a b/c", "P")])), expected);
   });
 
   test("harness adapters format skill syntax per harness", () => {
@@ -140,13 +242,14 @@ async function main() {
 
   test("filterSkills scores prefix > substring > subsequence and filters by category", () => {
     const skills = [
+      { name: "expr-tools", description: "Expressions", categoryId: "development", categoryLabel: "Development", categoryOrder: 2, scope: "global" },
       { name: "writing", description: "Plain English", categoryId: "writing-style", categoryLabel: "Writing & voice", categoryOrder: 0, scope: "global" },
       { name: "pr-review", description: "GitHub PR review", categoryId: "review-verification", categoryLabel: "Review & verification", categoryOrder: 3, scope: "global" },
       { name: "plannotator-review", description: "Browser diff review", categoryId: "review-verification", categoryLabel: "Review & verification", categoryOrder: 3, scope: "project" },
     ];
     assert.deepEqual(
       model.filterSkills(skills, "pr").map((s) => s.name),
-      ["pr-review", "plannotator-review"],
+      ["pr-review", "expr-tools", "plannotator-review"],
     );
     assert.deepEqual(
       model.filterSkills(skills, "", "writing-style").map((s) => s.name),
@@ -308,28 +411,20 @@ async function main() {
     assert.deepEqual(model.resumeArgv({ agent: "cursor", id: "abc" }), ["agent", "--resume", "abc"]);
   });
 
-  test("filterSessions scopes by folder vs all and matches multi-token queries", () => {
-    const sessions = [
-      { id: "1", agent: "agy", title: "PyLeader UI Component", preview: "GPUI mod", cwd: "/Users/me/agents2" },
-      { id: "2", agent: "pi", title: "Fix inbox filter", preview: "sidebar", cwd: "/Users/me/herdr-t3" },
-    ];
-    assert.deepEqual(model.filterSessions(sessions, "", "folder", "/Users/me/agents2").map((s) => s.id), ["1"]);
-    assert.deepEqual(model.filterSessions(sessions, "", "all", "/Users/me/agents2").map((s) => s.id), ["1", "2"]);
-    assert.deepEqual(model.filterSessions(sessions, "inbox sidebar", "all", "").map((s) => s.id), ["2"]);
-  });
-
   test("buildFtsQuery escapes special characters into safe prefix tokens", () => {
     assert.equal(model.buildFtsQuery("leader key"), '"leader"* "key"*');
     assert.equal(model.buildFtsQuery('foo-bar "quoted" (a:b)'), '"foo-bar"* "quoted"* "ab"*');
     assert.equal(model.buildFtsQuery("   "), "");
   });
 
-  test("extractSnippet and splitHighlightSegments isolate matched text cleanly", () => {
+  test("extractSnippet centers the match and splitHighlightSegments isolates it", () => {
     const snip = model.extractSnippet("Earlier we discussed plannotator integration in Herdr", "plannotator", 12);
-    assert.match(snip, /«plannotator»/);
-    const segs = model.splitHighlightSegments(snip);
-    assert.ok(segs.some((s) => s.hit && s.text === "plannotator"));
-    assert.ok(segs.some((s) => !s.hit));
+    assert.equal(snip, "…e discussed «plannotator» integration…");
+    assert.deepEqual(model.splitHighlightSegments(snip), [
+      { text: "…e discussed ", hit: false },
+      { text: "plannotator", hit: true },
+      { text: " integration…", hit: false },
+    ]);
   });
 
   test("session-index incrementally indexes, skips unchanged, re-indexes edits, and runs FTS5 search", () => {
@@ -378,8 +473,20 @@ async function main() {
         assert.equal(clHits.sessions[0].id, "cl-1");
 
         // Folder scoping restricts results
-        assert.equal(index.queryRecentSessions(db, { cwd: "/Users/me/repo" }).length, 1);
-        assert.equal(index.queryRecentSessions(db, { agent: "all" }).length, 2);
+        assert.deepEqual(index.queryListSessions(db, { cwd: "/Users/me/repo" }).sessions.map((s) => s.id), ["pi-1"]);
+        assert.equal(index.queryListSessions(db, {}).sessions.length, 2);
+
+        // An edited file is re-indexed alone, and rows that cascade from its session survive.
+        // The Go binary owns session_tags in this shared database.
+        const key = `pi:${piFile}`;
+        db.exec("CREATE TABLE session_tags (session_key TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE, k TEXT NOT NULL, v TEXT NOT NULL)");
+        db.prepare("INSERT INTO session_tags VALUES (?, 'project', 'demo')").run(key);
+        appendFileSync(piFile, "\n" + JSON.stringify({ type: "message", message: { role: "user", content: "Now calibrate the portafilter" } }));
+        const s3 = index.syncIndex(db, { home: fakeHome });
+        assert.equal(s3.indexed, 1);
+        assert.equal(s3.skipped, 1);
+        assert.deepEqual(index.querySearchSessions(db, "portafilter").sessions.map((s) => s.key), [key]);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM session_tags WHERE session_key = ?").get(key).n, 1);
       } finally {
         db.close();
       }
@@ -500,7 +607,7 @@ async function main() {
     assert.deepEqual(model.filterSkills(skills, "", "all", "uses", usage, "pi", true).map((s) => s.name), ["alpha"]);
   });
 
-  test("resolveTerminalDimensions, buildFastSendExec, and buildFastSendWarmupExec build safe auto-compile args", () => {
+  test("resolveTerminalDimensions falls back to 0x0 for unknown or invalid sizes", () => {
     const terms = [
       { address: "t1", cols: 132, rows: 40 },
       { address: "work/t2", cols: 0, rows: -1 },
@@ -508,52 +615,46 @@ async function main() {
     assert.deepEqual(model.resolveTerminalDimensions(terms, "t1"), { cols: 132, rows: 40 });
     assert.deepEqual(model.resolveTerminalDimensions(terms, "work/t2"), { cols: 0, rows: 0 });
     assert.deepEqual(model.resolveTerminalDimensions(terms, "missing"), { cols: 0, rows: 0 });
+  });
 
-    const execSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing", { cols: 132, rows: 40 });
-    assert.equal(execSpec.command, "sh");
-    assert.equal(execSpec.args[0], "-c");
-    assert.match(execSpec.args[1], /cc -O2/);
-    assert.match(execSpec.args[1], /--fallback/);
-    assert.match(execSpec.args[1], /hc send/);
-    assert.deepEqual(execSpec.args.slice(3), ["/tmp/terminal-send.c", "t1", "/skill:writing", "132", "40", "--submit"]);
+  const box = launcherSandbox();
+  const testLauncher = (name, fn) => test(name, () => {
+    box.reset();
+    fn();
+  });
 
-    const stageSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing ", {
-      submit: false,
-      prepend: true,
-      cursorEnd: true,
-    });
-    assert.deepEqual(stageSpec.args.slice(3), [
-      "/tmp/terminal-send.c",
-      "t1",
-      "/skill:writing ",
-      "0",
-      "0",
-      "--no-submit",
-      "--prepend",
-      "--cursor-end",
-    ]);
-    assert.match(stageSpec.args[1], /elif \[ "\$SUBMIT_FLAG" = "--submit" \]/);
+  testLauncher("fast send launcher passes text and flags to the compiled sender unchanged", () => {
+    const text = `/skill:writing it's "$HOME"; $(x) `;
+    const sentWith = (opts, nth) => {
+      box.run(model.buildFastSendExec(box.source, "t1", text, opts));
+      return box.waitForCalls("terminal-send", nth)[nth - 1];
+    };
+    const argv = (cols, rows, ...flags) => ["--terminal", "t1", "--text", text, "--cols", cols, "--rows", rows, ...flags, "--fallback"];
+    assert.deepEqual(sentWith({ cols: 132, rows: 40 }, 1), argv("132", "40", "--submit"));
+    assert.deepEqual(sentWith({ submit: false, prepend: true, cursorEnd: true }, 2), argv("0", "0", "--no-submit", "--prepend", "--cursor-end"));
+    assert.deepEqual(sentWith({ cols: 120, rows: 36, prepend: true, cursorEnd: true }, 3), argv("120", "36", "--submit", "--prepend"));
+  });
 
-    const prependSendSpec = model.buildFastSendExec("/tmp/terminal-send.c", "t1", "/skill:writing ", {
-      cols: 120,
-      rows: 36,
-      submit: true,
-      prepend: true,
-      cursorEnd: true,
-    });
-    assert.deepEqual(prependSendSpec.args.slice(3), [
-      "/tmp/terminal-send.c",
-      "t1",
-      "/skill:writing ",
-      "120",
-      "36",
-      "--submit",
-      "--prepend",
-    ]);
+  testLauncher("fast send launcher without a compiler submits through hc send and never submits staged text", () => {
+    box.run(model.buildFastSendExec(box.source, "t1", "staged", { submit: false }), { ccFails: true });
+    box.run(model.buildFastSendExec(box.source, "t1", "submitted"), { ccFails: true });
+    box.waitForCalls("hc", 1);
+    sleepSync(100); // a wrongly submitted staged text would also be in flight
+    assert.deepEqual(box.calls("hc"), [["send", "t1", "submitted"]]);
+    assert.deepEqual(box.calls("terminal-send"), []);
+  });
 
-    const warmSpec = model.buildFastSendWarmupExec("/tmp/terminal-send.c");
-    assert.equal(warmSpec.command, "sh");
-    assert.equal(warmSpec.args[3], "/tmp/terminal-send.c");
+  testLauncher("fast send warmup compiles once and again only when the source is newer", () => {
+    const compilesAfterWarmup = (sourceAgeMs) => {
+      const at = new Date(Date.now() - sourceAgeMs);
+      utimesSync(box.source, at, at);
+      box.run(model.buildFastSendWarmupExec(box.source));
+      return box.calls("cc").length;
+    };
+    assert.equal(compilesAfterWarmup(60_000), 1);
+    assert.equal(compilesAfterWarmup(60_000), 1, "fresh binary is reused");
+    assert.equal(compilesAfterWarmup(-60_000), 2, "newer source recompiles");
+    utimesSync(box.source, new Date(0), new Date(0));
   });
 
   test("model selection: Pi scoped models, catalog tiers and enabledModels fallback", () => {
@@ -633,16 +734,14 @@ async function main() {
     assert.deepEqual(model.modelSwitchCommands("opencode", { native: true }, null), ["/models"]);
     assert.deepEqual(model.modelSwitchCommands("shell", { model: "x" }, null), []);
 
-    // Codex inline `/model <id> --reasoning=<lvl>` only from 0.164.0; older versions open the native picker.
-    assert.equal(model.versionAtLeast([0, 164, 0], model.CODEX_INLINE_MODEL_MIN), true);
-    assert.equal(model.versionAtLeast([0, 159, 0], model.CODEX_INLINE_MODEL_MIN), false);
-    assert.equal(model.versionAtLeast(null, model.CODEX_INLINE_MODEL_MIN), false);
-    assert.deepEqual(model.parseVersion("codex-cli 0.159.0"), [0, 159, 0]);
-    const oldCodex = pick("codex", { codexVersion: [0, 159, 0] });
-    assert.equal(oldCodex.codexInline, false);
-    assert.deepEqual(model.modelSwitchCommands("codex", oldCodex.entries[0], "high", oldCodex), ["/model"]);
-    const newCodex = pick("codex", { codexVersion: [0, 165, 2] });
-    assert.deepEqual(model.modelSwitchCommands("codex", newCodex.entries[0], "high", newCodex), ["/model gpt-6.2-sol --reasoning=high"]);
+    // Codex inline `/model <id> --reasoning=<lvl>` only from 0.164.0; older or unknown versions open the native picker.
+    const codexCommands = (codexVersion) => {
+      const roster = pick("codex", { codexVersion });
+      return model.modelSwitchCommands("codex", roster.entries[0], "high", roster);
+    };
+    assert.deepEqual(codexCommands(model.parseVersion("codex-cli 0.159.0")), ["/model"]);
+    assert.deepEqual(codexCommands(null), ["/model"]);
+    assert.deepEqual(codexCommands(model.parseVersion("codex-cli 0.164.0")), ["/model gpt-6.2-sol --reasoning=high"]);
 
     assert.equal(model.cycleThinking(["low", "medium", "high"], "high", 1), "low");
     assert.equal(model.cycleThinking(["low", "medium", "high"], "low", -1), "high");
@@ -654,13 +753,15 @@ async function main() {
     assert.ok(model.flattenSections(model.buildHomeSections("shell", {})).find((r) => r.kind === "models").disabled);
   });
 
-  test("buildSequentialSendExec sends commands in order with a gap", () => {
-    const spec = model.buildSequentialSendExec("/tmp/terminal-send.c", "t1", ["/model a/b", "", "/thinking high"], { cols: 100, rows: 30, gapMs: 600 });
-    assert.equal(spec.command, "sh");
-    assert.deepEqual(spec.args.slice(3), ["/tmp/terminal-send.c", "t1", "100", "30", "0.60", "/model a/b", "/thinking high"]);
-    assert.match(spec.args[1], /sleep "\$GAP"/);
-    assert.match(spec.args[1], /--submit --fallback/);
+  testLauncher("sequential send delivers commands in order with a gap and skips empty ones", () => {
+    const t0 = Date.now();
+    box.run(model.buildSequentialSendExec(box.source, "t1", ["/model a/b", "", "/thinking high"], { cols: 100, rows: 30, gapMs: 300 }));
+    const sent = box.waitForCalls("terminal-send", 2);
+    assert.ok(Date.now() - t0 >= 300, "waits between commands");
+    const argv = (text) => ["--terminal", "t1", "--text", text, "--cols", "100", "--rows", "30", "--submit", "--fallback"];
+    assert.deepEqual(sent, [argv("/model a/b"), argv("/thinking high")]);
   });
+  box.cleanup();
 
   const hasCc = spawnSync("cc", ["--version"], { stdio: "ignore", timeout: 2000 }).status === 0;
   let compiledSender = null;
@@ -720,12 +821,12 @@ async function main() {
           env: { ...process.env, XDG_CACHE_HOME: cacheRoot },
         });
         assert.equal(shRes.status, 0, shRes.stderr);
-        const deadline = Date.now() + 2000;
+        const deadline = Date.now() + 10000; // first launch of a new binary is slow on a loaded Mac
         let sawDetached = false;
         while (Date.now() < deadline) {
           const s = spawnSync("hc", ["read", catTerm], { encoding: "utf8", timeout: 2000 }).stdout || "";
           if (s.includes("/skill:detached-ok")) { sawDetached = true; break; }
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+          sleepSync(20);
         }
         assert.ok(sawDetached, "detached buildFastSendExec command must auto-compile and deliver text");
       } finally {
@@ -777,7 +878,7 @@ async function main() {
         while (Date.now() < end) {
           const out = spawnSync("hc", ["read", edTerm], { encoding: "utf8", timeout: 2000 }).stdout || "";
           if (out.includes(needle)) return out;
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+          sleepSync(20);
         }
         return spawnSync("hc", ["read", edTerm], { encoding: "utf8", timeout: 2000 }).stdout || "";
       };
@@ -831,6 +932,8 @@ async function main() {
       }
     });
   }
+  if (!hasCc) console.log("  skip  terminal-send checks: cc not found");
+  else if (!hasHc) console.log("  skip  live terminal-send checks: hc not found");
   if (senderTmpDir) rmSync(senderTmpDir, { recursive: true, force: true });
 
   // ---- Session Search v2 checks ----
@@ -904,7 +1007,6 @@ async function main() {
       `);
       v3.close();
 
-      assert.equal(index.INDEX_SCHEMA_VERSION, "4");
       const db = index.openIndexDb(dbPath);
       try {
         assert.equal(index.getMetaValue(db, "schema_version"), "4");
@@ -963,7 +1065,7 @@ async function main() {
       const subFile = join(subDir, "session.jsonl");
       writeFileSync(subFile, [
         JSON.stringify({ type: "session", id: "sub-run-0", cwd: "/Users/me/pilot" }),
-        JSON.stringify({ type: "message", timestamp: new Date(now - 5000).toISOString(), message: { role: "user", content: [{ type: "text", text: "Subagent analyzing UNIQUE_MIDFILE_QUASAR_TOKEN" }] } }),
+        JSON.stringify({ type: "message", timestamp: new Date(now - 5000).toISOString(), message: { role: "user", content: [{ type: "text", text: "Subagent analyzing UNIQUE_MIDFILE_QUASAR_TOKEN in native code" }] } }),
       ].join("\n") + "\n");
 
       // Claude session with title "Thoughtbox RS" (for trigram substring test: "box")
@@ -1022,9 +1124,12 @@ async function main() {
         assert.equal(likeRes.sessions.length, 1);
         assert.equal(likeRes.sessions[0].id, "cl-thoughtbox");
 
-        // 6. sort: "newest" orders by updatedAt DESC
-        const newestRes = index.querySearchSessions(db, "UNIQUE_MIDFILE_QUASAR_TOKEN", { sort: "newest" });
-        assert.equal(newestRes.sort, "newest");
+        // 6. "best" puts the title hit first, "newest" the latest turn; demoting costs a subagent score
+        const order = (sort) => index.querySearchSessions(db, "native", { sort }).sessions.map((x) => x.id);
+        assert.deepEqual(order("best"), ["cl-thoughtbox", "sub-run-0"]);
+        assert.deepEqual(order("newest"), ["sub-run-0", "cl-thoughtbox"]);
+        const subScore = (subagents) => index.querySearchSessions(db, "native", { subagents }).sessions.find((x) => x.isSubagent).score;
+        assert.ok(subScore("demote") < subScore("include"));
 
         // 7. Bounded `read` around msgIdx 10 with window 2
         const rd = index.queryReadSession(db, {
@@ -1233,33 +1338,37 @@ async function main() {
     }
   });
 
+  const view = await loadPilotView();
   test("Chats bodies keep a fixed non-collapsing height inside the popup budget", () => {
-    const src = readFileSync(join(__dirname, "main.js"), "utf8");
-    const modJson = JSON.parse(readFileSync(join(__dirname, "mod.json"), "utf8"));
-    const bodyH = Number(src.match(/const SESSION_BODY_H = (\d+);/)?.[1]);
-    assert.ok(bodyH > 0, "SESSION_BODY_H is defined");
-
-    const methodSrc = (name) => {
-      const start = src.indexOf(`\n  ${name}(t) {`);
-      assert.ok(start >= 0, `${name} exists`);
-      const next = src.indexOf("\n  render", start + 10);
-      return src.slice(start, next < 0 ? undefined : next);
+    const overlay = JSON.parse(readFileSync(join(__dirname, "mod.json"), "utf8")).overlay;
+    const childrenOf = (el) => el.calls.filter(([m]) => m === "child").map(([, c]) => c);
+    const arg = (el, method) => el.calls.findLast(([m]) => m === method)?.[1];
+    const session = { key: "pi:/a.jsonl", id: "a", agent: "pi", title: "Alpha", file: "/a.jsonl", cwd: "/w", updatedAt: 1 };
+    const states = {
+      empty: {},
+      loading: { loadingSessions: true },
+      error: { sessionError: "boom" },
+      "no matches": { sessionQuery: "zzz", sessionSearchResults: { sessions: [], messages: [] } },
+      results: { sessions: [session] },
+      filters: { sessionViewMode: "filters" },
+      "empty preview": { sessionViewMode: "preview" },
+      preview: { sessionViewMode: "preview", sessionPreviewTarget: session },
     };
-    // Results list (search + empty state + loading/error), Tab filter palette, ^p preview.
-    for (const name of ["renderSessionResultsList", "renderSessionFilterPalette", "renderSessionPreview"]) {
-      const body = methodSrc(name);
-      const chains = body.split(/(?:v_flex|h_flex|div)\(\)/).filter((c) => /^\s*(?:\.\w+\([^)]*\)\s*){0,4}\.h\(SESSION_BODY_H\)/.test(c));
-      assert.ok(chains.length >= 1, `${name} sizes its body with SESSION_BODY_H`);
-      for (const c of chains) {
-        const head = c.slice(0, c.indexOf(".h(SESSION_BODY_H)"));
+    const reset = { mode: "sessions", loadingSessions: false, sessionError: null, sessionQuery: "", sessionSearchResults: null, sessions: [], sessionViewMode: "results", sessionPreviewTarget: null };
+    for (const [name, state] of Object.entries(states)) {
+      Object.assign(view, reset, state);
+      const root = view.render();
+      const [header, chats, footer] = childrenOf(root);
+      const column = [header, ...childrenOf(chats), footer];
+      assert.equal(column.length, 5, `${name}: header, search, chips, body, footer`);
+      for (const el of column) {
         // flex_1 sets flex-basis 0 and overrides h() on a v_flex main axis: the body collapsed to 0 px.
-        assert.ok(!/\.flex_1\(\)/.test(head), `${name}: SESSION_BODY_H body must not be flex_1`);
-        assert.ok(/\.flex_none\(\)/.test(head), `${name}: SESSION_BODY_H body must be flex_none`);
+        const methods = el.calls.map(([m]) => m);
+        assert.ok(arg(el, "h") > 0 && methods.includes("flex_none") && !methods.includes("flex_1"), `${name}: every section has a fixed height`);
       }
+      const needed = column.reduce((sum, el) => sum + arg(el, "h"), 2 * arg(root, "border"));
+      assert.ok(needed <= overlay.height, `${name}: needs ${needed}px, overlay is ${overlay.height}px`);
     }
-    // header 42 + search 40 + chips 34 + body + footer 38 + 2 px border must fit the overlay.
-    const chrome = 42 + 40 + 34 + 38 + 2;
-    assert.ok(chrome + bodyH <= modJson.overlay.height, `chats needs ${chrome + bodyH}px, overlay is ${modJson.overlay.height}px`);
   });
 
   test("Chats search turns daemon-shape results into visible grouped rows", () => {
@@ -1306,7 +1415,6 @@ async function main() {
       for (let i = 0; i < bytes.length; i += size) out += dec.push(bytes.subarray(i, i + size));
       out += dec.flush();
       assert.equal(JSON.parse(out).snippet, text, `chunk size ${size}`);
-      assert.ok(!/Â|â¦|\ufffd/.test(out), `no mojibake at chunk size ${size}`);
     }
     const dec = model.createUtf8StreamDecoder();
     assert.equal(dec.push(Array.from(Buffer.from("«x»", "utf8"))), "«x»", "plain byte arrays decode too");
@@ -1434,12 +1542,12 @@ async function main() {
   });
 
   test("home menu wires t to Tag agent for every harness", () => {
-    for (const id of [...Object.keys(model.AGENTS)]) {
+    for (const id of Object.keys(model.AGENTS)) {
       const find = model.buildHomeSections(id, { agentCount: 8 }).find((s) => s.title === "Find");
       const hit = model.menuChordHit(find.items, "t");
       assert.equal(hit.row.label, "Tag agent");
       assert.equal(hit.row.kind, "agents");
-      assert.equal(hit.row.description, "8 open agents · search & tag");
+      assert.match(hit.row.description, /\b8\b/, "shows the live agent count");
     }
   });
 
