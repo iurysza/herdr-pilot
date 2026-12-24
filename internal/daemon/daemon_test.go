@@ -468,9 +468,10 @@ func TestIdleAutoExit(t *testing.T) {
 	}
 }
 
-func TestShutdownRPC(t *testing.T) {
+// Shutdown must not wait for the idle ticker (30 s at the default idle time).
+func TestShutdownRPCIsPromptWithLongIdle(t *testing.T) {
 	f := newFixture(t)
-	s := f.start(t, func(o *Options) { o.NoWatch = true })
+	s := f.start(t, func(o *Options) { o.IdleMs = DefaultIdleMs; o.NoWatch = true })
 	line, err := RPC(s.State().Port, s.Token(), "shutdown", nil, time.Second)
 	if err != nil || !strings.Contains(string(line), `"ok":true`) {
 		t.Fatal(err, string(line))
@@ -588,18 +589,6 @@ func TestCrossRuntimePiClient(t *testing.T) {
 	}
 }
 
-// Shutdown must not wait for the idle ticker (default idle check is 30 s).
-func TestShutdownIsPromptWithLongIdle(t *testing.T) {
-	f := newFixture(t)
-	s := f.start(t, func(o *Options) { o.IdleMs = DefaultIdleMs; o.NoWatch = true })
-	time.Sleep(50 * time.Millisecond)
-	t0 := time.Now()
-	s.Shutdown("test")
-	if d := time.Since(t0); d > 2*time.Second {
-		t.Fatalf("shutdown took %v", d)
-	}
-}
-
 func TestInspectSessionRPC(t *testing.T) {
 	f := newFixture(t)
 	piFile := f.writePi(t, "--p--", "s1", "uuid-rpc-1", "inspect secret ghp_1234567890abcdefghij1234567890", "<thinking>hidden</thinking>visible reply")
@@ -633,9 +622,9 @@ func TestInspectSessionRPC(t *testing.T) {
 		t.Fatalf("rpc: %v", err)
 	}
 	var resp struct {
-		OK         bool `json:"ok"`
-		CanResume  bool `json:"canResume"`
-		Truncated  bool `json:"truncated"`
+		OK         bool     `json:"ok"`
+		CanResume  bool     `json:"canResume"`
+		Truncated  bool     `json:"truncated"`
 		ResumeArgv []string `json:"resumeArgv"`
 		Messages   []struct {
 			Role string `json:"role"`

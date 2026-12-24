@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/iurysza/herdr-pilot/internal/schema"
 )
 
 func runCLI(t *testing.T, args ...string) (map[string]any, string, int) {
@@ -53,10 +55,14 @@ func TestTagCommand(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "s.sqlite")
 	tf := filepath.Join(dir, "tags.jsonl")
-	// Create schema, then a session.
-	runCLI(t, "stats", "--db", db)
-	if out, err := exec.Command("sqlite3", db, `INSERT INTO sessions (key, agent, id, title) VALUES ('pi:/s/a.jsonl','pi','uuid-a','Grinder')`).CombinedOutput(); err != nil {
-		t.Skipf("sqlite3 CLI unavailable: %v %s", err, out)
+	conn, err := schema.Open(db, schema.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.Exec(`INSERT INTO sessions (key, agent, id, title) VALUES ('pi:/s/a.jsonl','pi','uuid-a','Grinder')`)
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	m, out, code := runCLI(t, "tag", "--db", db, "--tags-file", tf, "--agent", "pi", "--id", "uuid-a", "--cwd", "/abs/", "--tag", "project=agent-infra", "--tag", "role=lead", "--tag", "role=lead")

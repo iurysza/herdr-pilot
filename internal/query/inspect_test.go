@@ -23,6 +23,12 @@ func openInspectTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
+type seedMessage struct {
+	Idx  int
+	Role string
+	Text string
+}
+
 type seedSession struct {
 	Key        string
 	Agent      string
@@ -32,11 +38,7 @@ type seedSession struct {
 	Project    string
 	IsSubagent int
 	Tags       [][2]string
-	Messages   []struct {
-		Idx  int
-		Role string
-		Text string
-	}
+	Messages   []seedMessage
 }
 
 func seedInspectSession(t *testing.T, db *sql.DB, s seedSession) {
@@ -80,12 +82,11 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 	cursorFile := touchFixtureFile(t, dir, "cursor-sess-1.jsonl")
 
 	cases := []struct {
-		name        string
-		seed        seedSession
-		queryHar    string
-		wantResume  bool
-		wantArgv    []string
-		wantCwd     string
+		name     string
+		seed     seedSession
+		queryHar string
+		wantArgv []string
+		wantCwd  string
 	}{
 		{
 			name: "pi with existing jsonl",
@@ -93,7 +94,7 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 				Key: "pi:" + piFile, Agent: "pi", ID: "pi-sess-1", Path: piFile, Cwd: "/work/proj-a/",
 				Tags: [][2]string{{"project", "agent-infra"}},
 			},
-			queryHar: "pi", wantResume: true, wantArgv: []string{"pi", "--session", piFile}, wantCwd: "/work/proj-a",
+			queryHar: "pi", wantArgv: []string{"pi", "--session", piFile}, wantCwd: "/work/proj-a",
 		},
 		{
 			name: "claude via claude-code alias",
@@ -102,7 +103,7 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 				ID: "550e8400-e29b-41d4-a716-446655440000", Path: claudeFile, Cwd: "/private/tmp/wt",
 				Tags: [][2]string{{"project", "agent-infra"}},
 			},
-			queryHar: "claude-code", wantResume: true,
+			queryHar: "claude-code",
 			wantArgv: []string{"claude", "--resume", "550e8400-e29b-41d4-a716-446655440000"},
 			wantCwd:  "/tmp/wt",
 		},
@@ -112,7 +113,7 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 				Key: "codex:thread_019abc", Agent: "codex", ID: "thread_019abc", Path: codexFile, Cwd: "/work/codex",
 				Tags: [][2]string{{"project", "agent-infra"}},
 			},
-			queryHar: "codex", wantResume: true, wantArgv: []string{"codex", "resume", "thread_019abc"}, wantCwd: "/work/codex",
+			queryHar: "codex", wantArgv: []string{"codex", "resume", "thread_019abc"}, wantCwd: "/work/codex",
 		},
 		{
 			name: "agy via antigravity alias",
@@ -120,7 +121,7 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 				Key: "agy:conv-1234", Agent: "agy", ID: "conv-1234", Path: agyFile, Cwd: "/work/agy",
 				Tags: [][2]string{{"project", "agent-infra"}},
 			},
-			queryHar: "antigravity", wantResume: true, wantArgv: []string{"agy", "--resume", "conv-1234"}, wantCwd: "/work/agy",
+			queryHar: "antigravity", wantArgv: []string{"agy", "--resume", "conv-1234"}, wantCwd: "/work/agy",
 		},
 		{
 			name: "opencode db-backed with empty path",
@@ -128,7 +129,7 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 				Key: "opencode:ses_abc123", Agent: "opencode", ID: "ses_abc123", Path: "", Cwd: "/work/oc",
 				Tags: [][2]string{{"project", "agent-infra"}},
 			},
-			queryHar: "opencode", wantResume: true, wantArgv: []string{"opencode", "-s", "ses_abc123"}, wantCwd: "/work/oc",
+			queryHar: "opencode", wantArgv: []string{"opencode", "-s", "ses_abc123"}, wantCwd: "/work/oc",
 		},
 		{
 			name: "cursor with existing transcript",
@@ -136,7 +137,7 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 				Key: "cursor:cur_789", Agent: "cursor", ID: "cur_789", Path: cursorFile, Cwd: "",
 				Tags: [][2]string{{"project", "agent-infra"}},
 			},
-			queryHar: "cursor", wantResume: true, wantArgv: []string{"agent", "--resume", "cur_789"}, wantCwd: "",
+			queryHar: "cursor", wantArgv: []string{"agent", "--resume", "cur_789"}, wantCwd: "",
 		},
 	}
 
@@ -161,8 +162,8 @@ func TestInspectSessionSupportedHarnessResumeMetadata(t *testing.T) {
 			if res.Messages == nil {
 				t.Fatalf("messages must be non-nil slice")
 			}
-			if res.CanResume != tc.wantResume {
-				t.Errorf("canResume = %v, want %v", res.CanResume, tc.wantResume)
+			if !res.CanResume {
+				t.Error("expected canResume=true")
 			}
 			if !reflect.DeepEqual(res.ResumeArgv, tc.wantArgv) {
 				t.Errorf("resumeArgv = %#v, want %#v", res.ResumeArgv, tc.wantArgv)
@@ -191,12 +192,8 @@ func TestInspectSessionResumeFailClosedCases(t *testing.T) {
 			name: "expired pi transcript file",
 			seed: seedSession{
 				Key: "pi:" + missingPi, Agent: "pi", ID: "pi-expired", Path: missingPi, Cwd: "/work/a",
-				Tags: [][2]string{{"project", "agent-infra"}},
-				Messages: []struct {
-					Idx  int
-					Role string
-					Text string
-				}{{0, "user", "Still readable history"}},
+				Tags:     [][2]string{{"project", "agent-infra"}},
+				Messages: []seedMessage{{0, "user", "Still readable history"}},
 			},
 			wantCwd: "/work/a",
 		},
@@ -310,21 +307,13 @@ func TestInspectSessionCrossProjectAndIdentityIsolation(t *testing.T) {
 	// Session belonging to project-alpha with secret content.
 	seedInspectSession(t, db, seedSession{
 		Key: "pi:" + fAlpha, Agent: "pi", ID: "sess-alpha", Path: fAlpha, Cwd: "/work/project-alpha", Project: "project-alpha",
-		Tags: [][2]string{{"project", "project-alpha"}},
-		Messages: []struct {
-			Idx  int
-			Role string
-			Text string
-		}{{0, "user", "CONFIDENTIAL_ALPHA_PAYLOAD"}},
+		Tags:     [][2]string{{"project", "project-alpha"}},
+		Messages: []seedMessage{{0, "user", "CONFIDENTIAL_ALPHA_PAYLOAD"}},
 	})
 	// Legacy untagged session whose sessions.project and cwd match project-alpha.
 	seedInspectSession(t, db, seedSession{
 		Key: "pi:" + fUntagged, Agent: "pi", ID: "sess-untagged", Path: fUntagged, Cwd: "/work/project-alpha", Project: "project-alpha",
-		Messages: []struct {
-			Idx  int
-			Role string
-			Text string
-		}{{0, "user", "UNTAGGED_LEGACY_PAYLOAD"}},
+		Messages: []seedMessage{{0, "user", "UNTAGGED_LEGACY_PAYLOAD"}},
 	})
 	// Session with two conflicting project tags.
 	seedInspectSession(t, db, seedSession{
@@ -344,21 +333,13 @@ func TestInspectSessionCrossProjectAndIdentityIsolation(t *testing.T) {
 	fSame := touchFixtureFile(t, dir, "same.jsonl")
 	seedInspectSession(t, db, seedSession{
 		Key: "pi:" + fSame, Agent: "pi", ID: "shared-uuid", Path: fSame, Cwd: "/work/project-alpha",
-		Tags: [][2]string{{"project", "project-alpha"}},
-		Messages: []struct {
-			Idx  int
-			Role string
-			Text string
-		}{{0, "user", "From Pi"}},
+		Tags:     [][2]string{{"project", "project-alpha"}},
+		Messages: []seedMessage{{0, "user", "From Pi"}},
 	})
 	seedInspectSession(t, db, seedSession{
 		Key: "claude:shared-uuid", Agent: "claude", ID: "shared-uuid", Path: "", Cwd: "/work/project-beta",
-		Tags: [][2]string{{"project", "project-beta"}},
-		Messages: []struct {
-			Idx  int
-			Role string
-			Text string
-		}{{0, "user", "From Claude"}},
+		Tags:     [][2]string{{"project", "project-beta"}},
+		Messages: []seedMessage{{0, "user", "From Claude"}},
 	})
 
 	t.Run("cross-project request rejected without leaking other project or content", func(t *testing.T) {
@@ -501,11 +482,7 @@ func TestInspectSessionPrivacyAndSanitization(t *testing.T) {
 	seedInspectSession(t, db, seedSession{
 		Key: "claude:priv-1", Agent: "claude", ID: "priv-1", Cwd: "/work/priv",
 		Tags: [][2]string{{"project", "agent-infra"}},
-		Messages: []struct {
-			Idx  int
-			Role string
-			Text string
-		}{
+		Messages: []seedMessage{
 			{0, "system", "INTERNAL_SYSTEM_PROMPT_DO_NOT_SHOW"},
 			{1, "tool", "RAW_TOOL_ROLE_OUTPUT"},
 			{2, "toolResult", "RAW_TOOL_RESULT_ROLE"},
@@ -584,21 +561,13 @@ func TestInspectSessionPrivacyAndSanitization(t *testing.T) {
 
 func TestInspectSessionByteBoundingAndUTF8Safety(t *testing.T) {
 	db := openInspectTestDB(t)
-	msgs := make([]struct {
-		Idx  int
-		Role string
-		Text string
-	}, 0, 12)
+	msgs := make([]seedMessage, 0, 12)
 	for i := 0; i < 10; i++ {
 		role := "user"
 		if i%2 == 1 {
 			role = "assistant"
 		}
-		msgs = append(msgs, struct {
-			Idx  int
-			Role string
-			Text string
-		}{i, role, strings.Repeat("こんにちは🚀", 15)}) // ~300 bytes per message
+		msgs = append(msgs, seedMessage{i, role, strings.Repeat("こんにちは🚀", 15)}) // ~300 bytes per message
 	}
 	seedInspectSession(t, db, seedSession{
 		Key: "opencode:ses_bound", Agent: "opencode", ID: "ses_bound", Cwd: "/work/b",

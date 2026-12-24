@@ -46,7 +46,7 @@ func TestHelpHasNoSideEffects(t *testing.T) {
 			t.Errorf("%v: ran the command: %q", c, out.String())
 		}
 	}
-	if !strings.Contains(runHelp(t, "sync", "--help"), "--max-to-index") {
+	if _, out, _ := runCLI(t, "sync", "--help"); !strings.Contains(out, "--max-to-index") {
 		t.Error("sync help missing sync flags")
 	}
 	entries, err := os.ReadDir(dir)
@@ -67,11 +67,4 @@ func TestHelpUnknownCommand(t *testing.T) {
 	if code := run([]string{"help", "bogus"}, &out, &errb); code != 2 {
 		t.Fatalf("help bogus: exit %d, want 2", code)
 	}
-}
-
-func runHelp(t *testing.T, args ...string) string {
-	t.Helper()
-	var out, errb bytes.Buffer
-	run(args, &out, &errb)
-	return out.String()
 }

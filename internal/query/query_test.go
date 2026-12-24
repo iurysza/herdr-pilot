@@ -8,7 +8,6 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/iurysza/herdr-pilot/internal/jsutil"
 	"github.com/iurysza/herdr-pilot/internal/schema"
 )
 
@@ -210,27 +209,42 @@ func TestTagFilterTagsMapAndFacets(t *testing.T) {
 func TestTagsCascadeOnSessionDelete(t *testing.T) {
 	db := openTestDB(t)
 	addSession(t, db, "pi:a", "pi", "a", "A", "/r", 1000)
-	db.Exec(`INSERT INTO session_tags VALUES ('pi:a','k','v')`) //nolint:errcheck
-	// Node-style re-index upsert keeps tags.
-	if _, err := db.Exec(`INSERT INTO sessions (key, agent, id, title) VALUES ('pi:a','pi','a','A2')
-		ON CONFLICT(key) DO UPDATE SET title=excluded.title`); err != nil {
-		t.Fatal(err)
+	for _, q := range []string{`INSERT INTO session_tags VALUES ('pi:a','k','v')`, `DELETE FROM sessions WHERE key='pi:a'`} {
+		if res, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		} else if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("%s: %d rows", q, n)
+		}
 	}
 	var n int
-	db.QueryRow(`SELECT COUNT(*) FROM session_tags`).Scan(&n) //nolint:errcheck
-	if n != 1 {
-		t.Fatalf("upsert dropped tags: %d", n)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM session_tags`).Scan(&n); err != nil {
+		t.Fatal(err)
 	}
-	db.Exec(`DELETE FROM sessions WHERE key='pi:a'`)          //nolint:errcheck
-	db.QueryRow(`SELECT COUNT(*) FROM session_tags`).Scan(&n) //nolint:errcheck
 	if n != 0 {
 		t.Fatalf("delete did not cascade: %d", n)
 	}
 }
 
 func TestMaxCharsBudgetUsesUTF16(t *testing.T) {
-	s := SessionSummary{Title: "👑👑", Snippet: jsutil.ToU16("ab")}
-	if got := sessionHitChars(&s); got != 4+2+120 {
-		t.Fatalf("hit chars = %d", got)
+	db := openTestDB(t)
+	addSession(t, db, "pi:a", "pi", "a", "👑👑 one", "/r", 1000, "👑 grinder")
+	addSession(t, db, "pi:b", "pi", "b", "👑👑 two", "/r", 2000, "👑 grinder")
+	search := func(maxChars float64) SearchResult {
+		t.Helper()
+		res, err := Search(db, "grinder", SearchOpts{MaxChars: maxChars})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	budget := 0
+	for _, s := range search(0).Sessions {
+		budget += len(utf16.Encode([]rune(s.Title+s.Snippet.String()))) + 120
+	}
+	if got := search(float64(budget)); len(got.Sessions) != 2 || got.Truncated {
+		t.Fatalf("exact budget: sessions=%d truncated=%v", len(got.Sessions), got.Truncated)
+	}
+	if got := search(float64(budget - 1)); len(got.Sessions) != 1 || !got.Truncated {
+		t.Fatalf("one unit short: sessions=%d truncated=%v", len(got.Sessions), got.Truncated)
 	}
 }

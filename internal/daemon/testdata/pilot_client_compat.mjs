@@ -18,10 +18,6 @@ const read = await mod.callDaemon("read", { session: search.sessions[0].key, tai
 out.read = { ok: read.ok, totalMessages: read.totalMessages, messages: read.messages.length };
 const facets = await mod.callDaemon("facets", {}, { env });
 out.facets = { ok: facets.ok, total: facets.total };
-const t0 = performance.now();
-const N = 200;
-for (let i = 0; i < N; i++) await mod.callDaemon("search", { query: "grinder", limit: 20 }, { env });
-out.rttMsAvg = Number(((performance.now() - t0) / N).toFixed(3));
 try {
   await mod.callDaemon("read", { session: "does-not-exist" }, { env });
   out.notFound = "no error";

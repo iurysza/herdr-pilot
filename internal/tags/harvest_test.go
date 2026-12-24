@@ -6,7 +6,6 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"testing"
 
 	"github.com/iurysza/herdr-pilot/internal/schema"
@@ -14,35 +13,13 @@ import (
 
 type mockHC struct {
 	list []TerminalInfo
-	byID map[string]TerminalInfo
 	err  error
 }
 
-func (m mockHC) List(context.Context) ([]TerminalInfo, error) {
-	if m.err != nil {
-		return nil, m.err
-	}
-	out := make([]TerminalInfo, len(m.list))
-	copy(out, m.list)
-	return out, nil
-}
+func (m mockHC) List(context.Context) ([]TerminalInfo, error) { return m.list, m.err }
 
-func (m mockHC) Get(_ context.Context, addr string) (*TerminalInfo, error) {
-	if m.err != nil {
-		return nil, m.err
-	}
-	short := shortTerminalAddr(addr)
-	if ti, ok := m.byID[short]; ok {
-		cp := ti
-		return &cp, nil
-	}
-	for _, ti := range m.list {
-		if shortTerminalAddr(ti.Address) == short {
-			cp := ti
-			return &cp, nil
-		}
-	}
-	return nil, errors.New("terminal not found")
+func (m mockHC) Get(context.Context, string) (*TerminalInfo, error) {
+	return nil, errors.New("Harvest should only list terminals")
 }
 
 func readSessionTags(t *testing.T, db *sql.DB, key string) map[string][]string {
@@ -110,7 +87,7 @@ func TestIsInternalLabelAndGenericExtraction(t *testing.T) {
 	}
 }
 
-func TestResolveTerminalPiSessionVsPiSessionID(t *testing.T) {
+func TestResolveTerminalSession(t *testing.T) {
 	db, err := schema.Open(filepath.Join(t.TempDir(), "s.sqlite"), schema.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -129,76 +106,33 @@ func TestResolveTerminalPiSessionVsPiSessionID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. pi.session MUST NOT be used as an ID (it's a human title!).
-	h, err := ResolveTerminalSession(db, TerminalInfo{
-		Address: "t1",
-		Agent:   "pi",
-		Labels:  map[string]string{"pi.session": "Human Title"},
-	})
-	if err != nil || h.SessionKey != "" {
-		t.Fatalf("pi.session must not resolve as ID, got %+v err=%v", h, err)
-	}
-
-	// 2. pi.session.id resolves via (agent, id) -> "pi:<file path>".
-	h, err = ResolveTerminalSession(db, TerminalInfo{
-		Address: "t2",
-		Agent:   "pi",
-		Labels:  map[string]string{"pi.session": "Human Title", "pi.session.id": "uuid-real"},
-	})
-	if err != nil || h.SessionKey != "pi:/home/.pi/a.jsonl" {
-		t.Fatalf("pi.session.id: got %+v err=%v", h, err)
-	}
-
-	// 3. pi.session.file resolves directly.
-	h, err = ResolveTerminalSession(db, TerminalInfo{
-		Address: "t3",
-		Agent:   "pi",
-		Labels:  map[string]string{"pi.session.file": "/home/.pi/a.jsonl"},
-	})
-	if err != nil || h.SessionKey != "pi:/home/.pi/a.jsonl" {
-		t.Fatalf("pi.session.file: got %+v err=%v", h, err)
-	}
-
-	// 4. claude.session resolves Claude session.
-	h, err = ResolveTerminalSession(db, TerminalInfo{
-		Address: "t4",
-		Agent:   "claude-code",
-		Labels:  map[string]string{"claude.session": "cl-99"},
-	})
-	if err != nil || h.SessionKey != "claude:cl-99" {
-		t.Fatalf("claude.session: got %+v err=%v", h, err)
-	}
-
-	// 5. Codex fallback via (cwd, created_ms) window.
-	h, err = ResolveTerminalSession(db, TerminalInfo{
-		Address:   "t5",
-		Agent:     "codex",
-		Cwd:       "/work/codex/",
-		CreatedMs: 1700000098000,
-	})
-	if err != nil || h.SessionKey != "codex:cx-1" {
-		t.Fatalf("codex cwd+created_ms: got %+v err=%v", h, err)
-	}
-
-	// 6. Agy fallback via foreground argv (--resume) or (cwd, created_ms).
-	h, err = ResolveTerminalSession(db, TerminalInfo{
-		Address:    "t6",
-		Agent:      "zsh",
-		Status:     &TerminalStatus{App: "antigravity"},
-		Foreground: &TerminalFG{Argv: []string{"agy", "--resume", "agy-1"}},
-	})
-	if err != nil || h.SessionKey != "agy:agy-1" {
-		t.Fatalf("agy argv: got %+v err=%v", h, err)
-	}
-
-	// 7. OpenCode fallback via argv (-s).
-	h, err = ResolveTerminalSession(db, TerminalInfo{
-		Address: "t7",
-		Agent:   "opencode",
-		Argv:    []string{"opencode", "-s", "oc-1"},
-	})
-	if err != nil || h.SessionKey != "opencode:oc-1" {
-		t.Fatalf("opencode argv: got %+v err=%v", h, err)
+	for _, c := range []struct {
+		name string
+		term TerminalInfo
+		want string
+	}{
+		{"pi.session is a human title, never an id",
+			TerminalInfo{Agent: "pi", Labels: map[string]string{"pi.session": "Human Title"}}, ""},
+		{"pi.session.id",
+			TerminalInfo{Agent: "pi", Labels: map[string]string{"pi.session": "Human Title", "pi.session.id": "uuid-real"}}, "pi:/home/.pi/a.jsonl"},
+		{"pi.session.file",
+			TerminalInfo{Agent: "pi", Labels: map[string]string{"pi.session.file": "/home/.pi/a.jsonl"}}, "pi:/home/.pi/a.jsonl"},
+		{"claude.session",
+			TerminalInfo{Agent: "claude-code", Labels: map[string]string{"claude.session": "cl-99"}}, "claude:cl-99"},
+		{"codex by cwd and created_ms",
+			TerminalInfo{Agent: "codex", Cwd: "/work/codex/", CreatedMs: 1700000098000}, "codex:cx-1"},
+		{"agy by foreground argv",
+			TerminalInfo{Agent: "zsh", Status: &TerminalStatus{App: "antigravity"}, Foreground: &TerminalFG{Argv: []string{"agy", "--resume", "agy-1"}}}, "agy:agy-1"},
+		{"opencode by argv",
+			TerminalInfo{Agent: "opencode", Argv: []string{"opencode", "-s", "oc-1"}}, "opencode:oc-1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.term.Address = "t1"
+			h, err := ResolveTerminalSession(db, c.term)
+			if err != nil || h.SessionKey != c.want {
+				t.Fatalf("got %+v err=%v, want key %q", h, err, c.want)
+			}
+		})
 	}
 }
 
@@ -361,5 +295,4 @@ func TestHarvestLedgerAndLiveHC(t *testing.T) {
 	if _, err := Harvest(db, HarvestOptions{TagsFile: tf, NoHC: true}); err != nil {
 		t.Fatalf("NoHC should succeed, got %v", err)
 	}
-	_ = sort.Strings
 }
