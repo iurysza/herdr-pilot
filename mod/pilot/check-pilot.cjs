@@ -160,16 +160,22 @@ async function main() {
   });
 
   test("handoff redacts each secret shape and keeps the text around it", () => {
+    const jwt = `eyJ${"a".repeat(12)}.eyJ${"b".repeat(12)}.${"c".repeat(12)}`;
+    const googleKey = `AIza${"0".repeat(35)}`;
     for (const [input, secret] of [
       ["api_key=plainvalue123", "plainvalue123"],
+      ['{"api_key": "jsonsecret99"}', "jsonsecret99"],
       ["password: hunter22", "hunter22"],
       ["key sk-" + "a".repeat(24), "sk-aaaa"],
       ["pat ghp_" + "a".repeat(36), "ghp_aaaa"],
-      ["Authorization: Bearer " + "abc.def.".repeat(3), "abc.def."],
+      [`google ${googleKey}`, googleKey],
+      [`jwt ${jwt}`, jwt],
+      ["Authorization: Bearer shortToken12", "shortToken12"],
+      ["postgres://app:dbpass99@db.local/prod", "dbpass99"],
     ]) {
       const out = model.redact(`before ${input} after`);
       assert.ok(!out.includes(secret), `${input} -> ${out}`);
-      assert.match(out, /^before .*\[REDACTED\] after$/);
+      assert.match(out, /^before .*\[REDACTED\].* after$/);
     }
   });
 

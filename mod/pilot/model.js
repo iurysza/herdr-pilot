@@ -1169,14 +1169,35 @@ export function normalizeTurns(agent, raw) {
   return turns;
 }
 
-// Pi's redact regex (pi-vcc, MIT) plus common token shapes.
-const REDACT_KV = /(?:sshpass\s+-p\s*'[^']*'|sshpass\s+-p\s*"[^"]*"|sshpass\s+-p\s*\S+|password[=:]\s*\S+|api[_-]?key[=:]\s*\S+|secret[=:]\s*\S+|token[=:]\s*[A-Za-z0-9_\-.]{8,}|-i\s+\S+\.pem\b)/gi;
-const REDACT_TOKENS = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{20,}|\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})/g;
+// Secret redaction aligned with Go session inspector (internal/query/inspect.go):
+// PEM keys, provider tokens, Google keys, JWTs, Bearer/Basic headers, URL creds, sshpass/-i, and KV/JSON keys.
+const REDACT_PEM_CLOSED = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const REDACT_PEM_UNCLOSED = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+const REDACT_TOKENS = /(?:\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bglpat-[A-Za-z0-9_-]{20,}\b|\bnpm_[A-Za-z0-9]{30,}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}\b|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)/g;
+const REDACT_AUTH_HEADER = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
+const REDACT_URL_CREDS = /\b(https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp):\/\/([^/\s:@]+):([^/\s@]+)@/gi;
+const REDACT_SSHPASS = /\bsshpass\s+-p\s*(?:'[^']*'|"[^"]*"|\S+)/gi;
+const REDACT_SSH_KEY = /(^|\s)-i\s+\S+\.pem\b/gi;
+const REDACT_KV_SECRET = /(["']?[A-Za-z0-9_.-]*(?:password|passwd|api[_-]?key|apikey|secret(?:[_-]?key)?|client[_-]?secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|signing[_-]?key|encryption[_-]?key|session[_-]?token|bearer[_-]?token)["']?\s*[=:]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"`}\])]{4,}))/gi;
+const REDACT_KV_TOKEN = /(["']?(?:[A-Za-z0-9_.-]*[_-])?token["']?\s*[=:]\s*)(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([A-Za-z0-9_./+~-]{8,}))/gi;
+
+function replaceKvSecret(_match, prefix, dq, sq) {
+  if (dq !== undefined) return `${prefix}"[REDACTED]"`;
+  if (sq !== undefined) return `${prefix}'[REDACTED]'`;
+  return `${prefix}[REDACTED]`;
+}
 
 export function redact(text) {
   return String(text ?? "")
-    .replace(REDACT_KV, (match) => `${match.split(/[=:\s]+/)[0]} [REDACTED]`)
-    .replace(REDACT_TOKENS, (match) => (match.startsWith("Bearer") ? "Bearer [REDACTED]" : "[REDACTED]"));
+    .replace(REDACT_PEM_CLOSED, "[REDACTED]")
+    .replace(REDACT_PEM_UNCLOSED, "[REDACTED]")
+    .replace(REDACT_TOKENS, "[REDACTED]")
+    .replace(REDACT_AUTH_HEADER, "$1 [REDACTED]")
+    .replace(REDACT_URL_CREDS, "$1://$2:[REDACTED]@")
+    .replace(REDACT_SSHPASS, "sshpass -p [REDACTED]")
+    .replace(REDACT_SSH_KEY, "$1-i [REDACTED]")
+    .replace(REDACT_KV_SECRET, replaceKvSecret)
+    .replace(REDACT_KV_TOKEN, replaceKvSecret);
 }
 
 function capBlock(text, cap) {
