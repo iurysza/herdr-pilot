@@ -1442,7 +1442,8 @@ async function main() {
     const bad = [
       [{ hardThresholdPercent: 55 }, /must be below/], [{ backgroundThresholdPercent: 70 }, /must be below/],
       [{ hardThresholdPercent: 100 }, /10 to 99/], [{ models: [] }, /at least one/], [{ models: [{ model: "bare" }] }, /provider\/model/],
-      [{ reasons: ["never"] }, /reasons/], [{ nope: 1 }, /Unknown setting/], [{ prompt: "x", promptFile: "y" }, /not both/],
+      [{ reasons: ["never"] }, /reasons/], [{ nope: 1 }, /Unknown setting/], [{ prompt: "x", promptFile: "y" }, /only one of/],
+      [{ prompt: "x", promptPreset: "lean-fast" }, /only one of/], [{ promptPreset: "nope" }, /known preset/],
     ];
     for (const [patch, message] of bad) assert.throws(() => settings.saveCompaction(patch, env), message);
     assert.ok(!existsSync(file), "a rejected save writes nothing");
@@ -1460,6 +1461,47 @@ async function main() {
     const cli = spawnSync(process.execPath, [join(__dirname, "compaction-settings.mjs"), "reset-compaction"], { encoding: "utf8", env: { ...process.env, ...env } });
     assert.deepEqual(JSON.parse(cli.stdout).compaction.userOverrides, {});
     assert.ok(!existsSync(file));
+  }));
+
+  const presets = settings.COMPACTION_PROMPT_PRESETS;
+  test("prompt presets are complete and their prompts hold the promised sections", () => {
+    const sections = {
+      "factory-anchored": ["Session Intent", "Decisions & Rationale", "File & Code State", "Verification & Errors", "Next Steps"],
+      "claude-9-section": ["1. Primary Request and Intent", "2. Key Technical Concepts", "3. Files and Code Sections", "4. Errors and Fixes", "5. Problem Solving", "6. All User Messages", "7. Pending Tasks", "8. Current Work", "9. Next Step"],
+      "codex-handoff": ["Goal & Constraints", "Progress", "Key Decisions", "Next Steps", "Critical References"],
+      "debug-forensics": ["Symptom & Repro", "Exact Errors & Logs", "Hypotheses Tested", "Confirmed Findings", "Changes Tried", "Next Diagnostic Step"],
+      "lead-orchestration": ["Active Goal & Scope", "Workers, Branches & Commits", "User Decisions & Standing Constraints", "Open Threads & Cards", "Verified vs Unverified", "Immediate Next Actions"],
+      "lean-fast": ["Active Task", "Decisions & Constraints", "State", "Next"],
+    };
+    assert.deepEqual(presets.map((p) => p.id), Object.keys(sections));
+    for (const preset of presets) {
+      assert.deepEqual(Object.keys(preset), ["id", "label", "description", "prompt"]);
+      assert.ok(preset.label && preset.description);
+      assert.deepEqual([...preset.prompt.matchAll(/^## (.+)$/gm)].map((m) => m[1]), sections[preset.id], preset.id);
+      assert.match(preset.prompt, /<previous-summary>/, `${preset.id} says how to merge an earlier summary`);
+    }
+  });
+
+  test("promptPreset layers with prompt and promptFile as one setting", () => withPiHome(({ agent, env, put, load }) => {
+    put("agent/settings.json", { compactionModel: { model: "a/one", promptPreset: "lean-fast" } });
+    const saved = () => JSON.parse(readFileSync(join(agent, "pi-compaction-model.json"), "utf8"));
+    const active = () => {
+      const { prompt, promptFile, promptPreset } = load().compaction.effective;
+      return { ...(prompt && { prompt }), ...(promptFile && { promptFile }), ...(promptPreset && { promptPreset }) };
+    };
+    assert.deepEqual(active(), { promptPreset: "lean-fast" });
+    assert.deepEqual(load().compaction.presets, presets);
+    for (const patch of [{ prompt: "mine" }, { promptPreset: "codex-handoff" }, { promptFile: "p.md" }, { promptPreset: "debug-forensics" }]) {
+      settings.saveCompaction(patch, env);
+      assert.deepEqual(saved(), patch, "the other two are cleared");
+      assert.deepEqual(active(), patch, "and it beats the profile");
+    }
+    settings.saveCompaction({ prompt: null, promptFile: null, promptPreset: null }, env);
+    assert.deepEqual(active(), {}, "null turns off the profile preset");
+    for (const bad of [{ promptPreset: "nope" }, { promptPreset: "lean-fast", prompt: "x" }, { promptPreset: "lean-fast", prompt: "x", promptFile: "y" }]) {
+      put("agent/pi-compaction-model.json", bad);
+      assert.deepEqual(active(), {}, `${JSON.stringify(bad)} falls back to Pi's prompt`);
+    }
   }));
 
   test("handoff settings save, fall back per field and shape the artifact", () => withPiHome(({ project, env, put, load }) => {
@@ -1489,7 +1531,7 @@ async function main() {
 
   test("settings rows cycle, validate and report through effects", () => {
     const data = {
-      compaction: { editable: { enabled: true, models: [{ model: "a/one", thinking: "low" }], reasons: ["manual", "threshold", "overflow"], attemptTimeoutSeconds: 90, backgroundThresholdPercent: 55, hardThresholdPercent: 70 }, userOverrides: {}, models: [{ label: "One", provider: "a", model: "one", tier: "fast" }] },
+      compaction: { editable: { enabled: true, models: [{ model: "a/one", thinking: "low" }], reasons: ["manual", "threshold", "overflow"], attemptTimeoutSeconds: 90, backgroundThresholdPercent: 55, hardThresholdPercent: 70 }, userOverrides: {}, presets, models: [{ label: "One", provider: "a", model: "one", tier: "fast" }] },
       handoff: { effective: model.HANDOFF_DEFAULTS, userOverrides: {} },
     };
     const act = (tab, id) => model.settingsRows(tab, data).find((r) => r.id === id).activate();
@@ -1506,6 +1548,20 @@ async function main() {
     assert.deepEqual(model.filterPickerOptions(picker, "b/two").at(-1).effect, { save: { models: [{ model: "b/two", thinking: "low" }] } });
     assert.deepEqual(act("handoff", "maxWorkingFiles"), { save: { maxWorkingFiles: 10 } });
     assert.ok(act("handoff", "reset").notice, "nothing to reset");
+
+    const promptRow = (config) => model.settingsRows("compaction", { compaction: { ...data.compaction, editable: { ...data.compaction.editable, ...config } } }).find((r) => r.id === "prompt");
+    for (const [config, value, selected] of [
+      [{}, "Pi default", "Pi default"],
+      [{ promptPreset: "factory-anchored" }, "Factory anchored", "Factory anchored"],
+      [{ prompt: "mine" }, "Custom inline", "Edit custom prompt…"],
+      [{ promptFile: "p.md" }, "File: p.md", "Set prompt file path…"],
+    ]) {
+      assert.equal(promptRow(config).value, value);
+      const { options } = promptRow(config).activate().picker;
+      assert.deepEqual(options.map((o) => o.label), ["Pi default", ...presets.map((p) => p.label), "Edit custom prompt…", "Set prompt file path…"]);
+      assert.deepEqual(options.filter((o) => o.selected).map((o) => o.label), [selected]);
+      assert.equal(options.at(-2).effect.input.value, config.prompt ?? (config.promptPreset ? presets[0].prompt : ""), `${value}: editor text`);
+    }
 
     // The same data drives the view: tabs, pickers and Back.
     const cx = { notify() {}, spawn() {}, stop_propagation() {} };
@@ -1524,6 +1580,32 @@ async function main() {
     assert.equal(view.settingsDialogs.at(-1).picker.title, "Primary model");
     press("escape");
     assert.equal(view.settingsDialogs.length, 0);
+
+    // The preset picker: j, k and Enter work, a choice saves, and the editor starts from the active preset.
+    const runs = [];
+    view.runSettings = (args) => runs.push([args[0], JSON.parse(args[2])]);
+    data.compaction.editable.promptPreset = "factory-anchored";
+    view.settingsIndex.compaction = model.settingsRows("compaction", data).findIndex((r) => r.id === "prompt");
+    press("enter");
+    assert.equal(view.settingsDialogs.at(-1).index, 1, "opens on the active preset");
+    press("j");
+    press("enter");
+    press("k");
+    press("up");
+    press("enter");
+    assert.deepEqual(runs, [
+      ["save-compaction", { promptPreset: "claude-9-section" }],
+      ["save-compaction", { prompt: null, promptFile: null, promptPreset: null }],
+    ]);
+    press("up");
+    press("up");
+    press("enter");
+    assert.equal(view.settingsDialogs.at(-1).input.value, presets[0].prompt);
+    press("escape");
+    assert.equal(view.settingsDialogs.length, 1, "Back returns to the picker");
+    press("escape");
+    delete view.runSettings;
+    delete data.compaction.editable.promptPreset;
     press("escape");
     assert.deepEqual([view.mode, view.groupStack.length], ["menu", 2], "Back lands on the Compaction submenu");
     view.groupStack = [];

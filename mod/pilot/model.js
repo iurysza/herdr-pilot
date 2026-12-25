@@ -2451,7 +2451,8 @@ export function filterPickerOptions(picker, query = "") {
 // ---- Compaction and handoff settings ----
 // A row's activate() returns one effect for the view to carry out:
 //   { save: patch, notice? } | { reset: true } | { notice }
-//   | { picker: { title, options: [{ label, detail?, selected?, effect }], custom?: text => effect | null } }
+//   | { picker: { title, options: [{ label, detail?, selected?, effect }], custom?: text => effect | null, menu?: true } }
+//     (menu: a short fixed list with no filter field, so j and k move)
 //   | { input: { title, hint, value, multiline?, parse: text => effect } }
 
 export const COMPACTION_REASONS = ["manual", "threshold", "overflow"];
@@ -2529,7 +2530,7 @@ function numberPicker({ title, current, off, presets, format, hint, parse, check
   return { picker: { title, options } };
 }
 
-export function compactionSettingsRows({ editable: config, userOverrides, models }) {
+export function compactionSettingsRows({ editable: config, userOverrides, models, presets }) {
   const [primary, ...fallbacks] = config.models;
   const { backgroundThresholdPercent: background, hardThresholdPercent: hard, compactOnExitMinTokens: exit } = config;
   const overrides = Object.keys(userOverrides).length;
@@ -2539,6 +2540,7 @@ export function compactionSettingsRows({ editable: config, userOverrides, models
   const inRange = (value) => (value >= 10 && value <= 99 ? "" : "enter a number from 10 to 99.");
   const reasons = COMPACTION_REASONS.filter((r) => config.reasons.includes(r)).join();
   const reasonIndex = REASON_SETS.findIndex(([, set]) => set.join() === reasons);
+  const preset = presets.find((p) => p.id === config.promptPreset);
 
   return [
     {
@@ -2627,22 +2629,34 @@ export function compactionSettingsRows({ editable: config, userOverrides, models
       }),
     },
     {
-      id: "prompt", label: "Summary prompt", value: config.promptFile ? `File: ${config.promptFile}` : config.prompt ? "Custom inline" : "Pi default",
+      id: "prompt", label: "Summary prompt", value: config.promptFile ? `File: ${config.promptFile}` : config.prompt ? "Custom inline" : preset?.label ?? "Pi default",
       help: "Instructions for the summary. The first message, file lists and session pointer are always added.",
       activate: () => {
-        const field = (key, title, hint, multiline) => ({
+        const field = (key, title, hint, multiline, value) => ({
           input: {
-            title, hint, multiline, value: config[key] ?? "",
+            title, hint, multiline, value,
             parse: (text) => (text.trim() ? { save: { [key]: multiline ? text : text.trim() } } : { notice: "Not saved: it is empty. Pick Pi default to remove a custom prompt." }),
           },
         });
         return {
           picker: {
             title: "Summary prompt",
+            menu: true,
             options: [
-              { label: "Pi default", selected: !config.prompt && !config.promptFile, effect: { save: { prompt: null, promptFile: null } } },
-              { label: "Set prompt file path", detail: config.promptFile ?? "", selected: Boolean(config.promptFile), effect: field("promptFile", "Prompt file path", "~/.pi/agent/prompts/compaction.md", false) },
-              { label: "Edit inline prompt", selected: Boolean(config.prompt), effect: field("prompt", "Summary prompt", "Instructions for the summary…", true) },
+              {
+                label: "Pi default", detail: "Pi's built-in summary + Hermes extras",
+                selected: !config.prompt && !config.promptFile && !preset,
+                effect: { save: { prompt: null, promptFile: null, promptPreset: null } },
+              },
+              ...presets.map((p) => ({ label: p.label, detail: p.description, selected: p === preset, effect: { save: { promptPreset: p.id } } })),
+              {
+                label: "Edit custom prompt…", detail: preset ? `Starts from ${preset.label}` : "", selected: Boolean(config.prompt),
+                effect: field("prompt", "Summary prompt", "Instructions for the summary…", true, config.prompt ?? preset?.prompt ?? ""),
+              },
+              {
+                label: "Set prompt file path…", detail: config.promptFile ?? "", selected: Boolean(config.promptFile),
+                effect: field("promptFile", "Prompt file path", "~/.pi/agent/prompts/compaction.md", false, config.promptFile ?? ""),
+              },
             ],
           },
         };

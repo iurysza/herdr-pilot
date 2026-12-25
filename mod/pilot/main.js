@@ -1708,10 +1708,16 @@ export default class Pilot extends View {
     });
   }
 
+  // The settings list and menu pickers have no text field, so the popup itself takes the keys.
+  settingsTakesKeys() {
+    const dialog = this.settingsDialogs.at(-1);
+    return !dialog || Boolean(dialog.picker?.menu);
+  }
+
   // Put the keyboard on the innermost dialog, or on the settings list.
   focusSettings(cx) {
     const dialog = this.settingsDialogs.at(-1);
-    if (!dialog) this.menuFocus.focus();
+    if (this.settingsTakesKeys()) this.menuFocus.focus();
     else if (dialog.input?.multiline) this.settingsTextarea.focus();
     else {
       this.settingsInput.set_value(dialog.query);
@@ -1787,10 +1793,11 @@ export default class Pilot extends View {
     const dialog = this.settingsDialogs.at(-1);
     const { control, platform, alt, shift } = e.modifiers;
     const plain = !control && !platform && !alt && !shift;
-    const letters = plain && !dialog; // in a dialog, letters are typed text
+    const takesKeys = this.settingsTakesKeys();
+    const letters = plain && takesKeys; // in other dialogs, letters are typed text
     const down = e.key === "down" || (letters && e.key === "j") || (control && (e.key === "j" || e.key === "n"));
     const up = e.key === "up" || (letters && e.key === "k") || (control && (e.key === "k" || e.key === "p"));
-    if (e.key === "escape" || (!dialog && (e.key === "backspace" || (control && e.key === "h")))) {
+    if (e.key === "escape" || (takesKeys && (e.key === "backspace" || (control && e.key === "h")))) {
       cx.stop_propagation();
       this.goBack(cx);
     } else if ((down || up) && !dialog?.input) {
@@ -1799,7 +1806,7 @@ export default class Pilot extends View {
     } else if (!dialog && ["left", "right", "tab"].includes(e.key)) {
       cx.stop_propagation();
       this.showSettingsTab(this.settingsTab === "handoff" ? "compaction" : "handoff", cx);
-    } else if (!dialog && (e.key === "enter" || e.key === "space")) {
+    } else if (takesKeys && (e.key === "enter" || e.key === "space")) {
       cx.stop_propagation();
       this.confirmSettings(cx);
     }
@@ -5132,7 +5139,8 @@ export default class Pilot extends View {
       );
   }
 
-  renderSettingsRow(t, { id, active, label, value, chosen = false, onHover, onClick }) {
+  // `value` is a chip on the right; `description` is plain text next to the label.
+  renderSettingsRow(t, { id, active, label, value, description, chosen = false, onHover, onClick }) {
     return h_flex()
       .id(id)
       .h(31)
@@ -5148,7 +5156,7 @@ export default class Pilot extends View {
       })
       .on_click((_e, cx) => onClick(cx))
       .child(div().w(170).flex_none().truncate().font_medium().text_color(active ? t.foreground : alpha(t.foreground, "e6")).child(label))
-      .child(div().flex_1())
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(description ?? ""))
       .when(Boolean(value), (el) =>
         el.child(
           mono(
@@ -5195,7 +5203,7 @@ export default class Pilot extends View {
     if (input?.multiline) {
       return column.child(field(v_flex()).h(300).py(6).child(Textarea.new(this.settingsTextarea).size_full().text_size(12.5).text_color(t.foreground)));
     }
-    column.child(field(h_flex()).h(32).items_center().child(Input.new(this.settingsInput).flex_1().h_full().text_size(13).text_color(t.foreground)));
+    if (!picker?.menu) column.child(field(h_flex()).h(32).items_center().child(Input.new(this.settingsInput).flex_1().h_full().text_size(13).text_color(t.foreground)));
     if (input) return column.child(div().px(16).py(8).text_size(12).text_color(t.dim).child(input.hint));
 
     const options = this.settingsOptions(dialog);
@@ -5216,7 +5224,7 @@ export default class Pilot extends View {
                   id: `settings-option-${this.settingsDialogs.length}-${i}`,
                   active: i === dialog.index,
                   label: option.label,
-                  value: option.detail,
+                  [picker.menu ? "description" : "value"]: option.detail,
                   chosen: Boolean(option.selected),
                   onHover: (cx) => {
                     dialog.index = i;
@@ -5420,7 +5428,7 @@ export default class Pilot extends View {
       .shadow_2xl()
       .text_size(13)
       .line_height("18px")
-      .when(isMenu || isModels || (isSettings && !this.settingsDialogs.length), (el) =>
+      .when(isMenu || isModels || (isSettings && this.settingsTakesKeys()), (el) =>
         el.track_focus(this.menuFocus).on_key_down((e, cx) => onListKey.call(this, e, cx)),
       )
       .child(this.renderHeader(t))

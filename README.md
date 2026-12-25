@@ -69,6 +69,8 @@ flowchart LR
 
 The settings view edits the same files as `/compact-model settings` and `/handoff settings` in Pi: `~/.pi/agent/pi-compaction-model.json` and `~/.pi/agent/pi-handoff.json`. It never writes `settings.json`. Pilot's own handoff uses the placement, git state and working files settings. The other handoff settings apply to `/handoff` in Pi.
 
+**Summary prompt** offers Pi's default, six presets, your own text or a file. A preset is saved by id as `promptPreset`, and Pi looks up the text, so `mod/pilot/compaction-presets.json` must match the presets in `pi-extensions`. To change a preset, select it and then choose **Edit custom prompt…**, which starts from its text.
+
 ## Standalone CLI
 
 `bin/pilot-sessions` exposes the incremental SQLite FTS5 index to any shell or agent as JSON. It runs the native Go binary when one is built and falls back to the Node indexer (Node 22.5+) otherwise.

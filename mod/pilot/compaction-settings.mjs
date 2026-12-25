@@ -29,6 +29,11 @@ const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v)
 const isText = (v) => typeof v === "string" && v.trim().length > 0;
 const isPercent = (v) => typeof v === "number" && v >= 10 && v <= 99;
 
+// [{ id, label, description, prompt }]. Must match the presets in pi-extensions: Pi resolves the saved id.
+export const COMPACTION_PROMPT_PRESETS = JSON.parse(readFileSync(new URL("./compaction-presets.json", import.meta.url), "utf8"));
+const PRESET_IDS = new Set(COMPACTION_PROMPT_PRESETS.map((preset) => preset.id));
+const PROMPT_KEYS = ["prompt", "promptFile", "promptPreset"];
+
 // ---- Files ----
 
 export function agentDir(env = process.env, home = homedir()) {
@@ -83,7 +88,7 @@ const KEY_GROUPS = [
   ["models", "model"],
   ["thinking", "thinkingLevel"],
   ["hardThresholdPercent", "thresholdPercent"],
-  ["prompt", "promptFile"],
+  PROMPT_KEYS,
 ];
 
 export function mergeLayers(base, layer) {
@@ -116,10 +121,8 @@ function parseCompaction(raw) {
   if (isPercent(hard)) out.hardThresholdPercent = hard;
   if (isPercent(background) && !(isPercent(hard) && background >= hard)) out.backgroundThresholdPercent = background;
 
-  if (isText(raw.prompt) !== isText(raw.promptFile)) {
-    if (isText(raw.prompt)) out.prompt = raw.prompt;
-    else out.promptFile = raw.promptFile;
-  }
+  const [promptKey, ...conflicting] = PROMPT_KEYS.filter((key) => isText(raw[key]));
+  if (promptKey && !conflicting.length && (promptKey !== "promptPreset" || PRESET_IDS.has(raw.promptPreset))) out[promptKey] = raw[promptKey];
   const exit = raw.compactOnExitMinTokens;
   if (typeof exit === "number" && exit > 0) out.compactOnExitMinTokens = exit;
   return out;
@@ -186,6 +189,7 @@ const compactionRules = {
   attemptTimeoutSeconds: [(v) => Number.isFinite(v) && v > 0, "must be a positive number"],
   prompt: [(v) => v === null || isText(v), "must not be empty"],
   promptFile: [(v) => v === null || isText(v), "must not be empty"],
+  promptPreset: [(v) => v === null || PRESET_IDS.has(v), "must be a known preset id"],
 };
 
 const flag = [(v) => typeof v === "boolean", "must be true or false"];
@@ -211,7 +215,7 @@ function checkPatch(patch, rules) {
 
 export function saveCompaction(patch, env = process.env) {
   checkPatch(patch, compactionRules);
-  if (isText(patch.prompt) && isText(patch.promptFile)) throw new Error("Set prompt or promptFile, not both.");
+  if (PROMPT_KEYS.filter((key) => isText(patch[key])).length > 1) throw new Error("Set only one of prompt, promptFile and promptPreset.");
   const path = compactionPath(env);
   const next = mergeLayers(readForUpdate(path), patch);
   if ("backgroundThresholdPercent" in patch || "hardThresholdPercent" in patch) {
@@ -266,6 +270,7 @@ export function loadSettings({ cwd = "", env = process.env } = {}) {
     compaction: {
       ...layerCompaction(settings.compactionModel, readObject(compactionPath(env)), projectSection(cwd, settings, dir)),
       overridePath: compactionPath(env),
+      presets: COMPACTION_PROMPT_PRESETS,
       models: roster.entries.map(({ label, provider, model, tier }) => ({ label, provider, model, tier })),
     },
     handoff: {
