@@ -220,6 +220,13 @@ const keycap = (t, label, active = false) =>
     .text_color(active ? t.accent : alpha(t.foreground, "c8"))
     .child(label);
 
+// Handle a press of any button on `el` and keep it from the handlers further out.
+const onAnyPress = (el, handler = () => {}) =>
+  ["left", "right", "middle"].reduce((acc, button) => acc.on_mouse_down(button, (_e, cx) => {
+    handler();
+    cx.stop_propagation();
+  }), el);
+
 function shortCategory(label) {
   const map = {
     "Writing & voice": "Writing",
@@ -1749,7 +1756,6 @@ export default class Pilot extends View {
 
   // Put the keyboard on the innermost dialog, or on the settings list.
   focusSettings(cx) {
-    this.lastTabAt = 0;
     const dialog = this.settingsDialogs.at(-1);
     const target = this.activeFocus();
     if (target === this.settingsInput) target.set_value(dialog.query);
@@ -2594,6 +2600,7 @@ export default class Pilot extends View {
   }
 
   handleSessionKey(e, cx) {
+    if (this.consumeTab(e, cx)) return;
     if (e.key === "escape") {
       cx.stop_propagation();
       this.goBack(cx);
@@ -2676,7 +2683,6 @@ export default class Pilot extends View {
       this.moveSession(-1, cx);
       return;
     }
-    if (this.consumeTab(e, cx)) return;
     if (e.key === "enter" && (e.modifiers.shift || e.modifiers.platform)) {
       cx.stop_propagation();
       this.resumeCurrentSession("split", cx);
@@ -3879,8 +3885,9 @@ export default class Pilot extends View {
           )
           .when(blocks.length > 0, (el) =>
             el.children(
+              // The text takes focus itself, so Cmd+C can copy a selection. Keep the root from taking it back.
               blocks.map((block, i) =>
-                div()
+                onAnyPress(div())
                   .id(`skill-detail-block-${skill.name}-${this.detailRev}-${i}`)
                   .flex_none()
                   .w_full()
@@ -5417,12 +5424,8 @@ export default class Pilot extends View {
     const isSettings = this.mode === "compaction-settings";
     const onListKey = isModels ? this.handleModelKey : isSettings ? this.handleSettingsKey : this.handleMenuKey;
 
-    return v_flex()
+    return onAnyPress(v_flex(), () => this.activeFocus().focus())
       .id("pilot-root")
-      .on_mouse_down("left", (_e, cx) => {
-        this.activeFocus().focus();
-        cx.stop_propagation();
-      })
       .on_action("pilot_tab_next", (_e, cx) => {
         cx.stop_propagation();
         this.stepTab(1, cx);

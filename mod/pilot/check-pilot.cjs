@@ -1421,6 +1421,46 @@ async function main() {
     assert.equal(stops, 11);
   });
 
+  test("Every mouse button keeps focus, and selectable skill text keeps its own", () => {
+    const popup = Object.create(view);
+    let focused = 0;
+    let stops = 0;
+    const cx = { notify() {}, stop_propagation() { stops++; } };
+    const presses = (el) => el.calls.filter(([m]) => m === "on_mouse_down");
+    popup.menuFocus = { focus() { focused++; } };
+    const root = presses(popup.render());
+    assert.deepEqual(root.map(([, button]) => button), ["left", "right", "middle"]);
+    for (const [, , handler] of root) handler({}, cx);
+    assert.deepEqual([focused, stops], [3, 3]);
+
+    popup.detailFocus = { focus() { focused++; } };
+    Object.assign(popup, { mode: "skill-detail", detailSkill: { name: "x", path: "/x/SKILL.md" }, detailBlocks: ["text"] });
+    const find = (el) => {
+      if (!el?.calls) return null;
+      if (el.calls.some(([m, id]) => m === "id" && String(id).startsWith("skill-detail-block-"))) return el;
+      for (const [m, arg] of el.calls) {
+        const hit = m === "child" ? find(arg) : m === "children" ? arg.map(find).find(Boolean) : null;
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const block = presses(find(popup.render()));
+    assert.equal(block.length, 3);
+    for (const [, , handler] of block) handler({}, cx);
+    assert.deepEqual([focused, stops], [3, 6], "stops the press without moving focus");
+  });
+
+  test("Raw Tab is consumed in every session view", () => {
+    for (const from of ["results", "filters", "preview"]) {
+      const popup = Object.create(view);
+      let stops = 0;
+      Object.assign(popup, { mode: "sessions", sessionViewMode: from, lastTabAt: 0 });
+      popup.handleSessionKey({ key: "tab", modifiers: {} }, { notify() {}, spawn() {}, stop_propagation() { stops++; } });
+      assert.equal(stops, 1, from);
+      assert.equal(popup.sessionViewMode, from === "filters" ? "results" : "filters");
+    }
+  });
+
   test("Chats bodies keep a fixed non-collapsing height inside the popup budget", () => {
     const overlay = JSON.parse(readFileSync(join(__dirname, "mod.json"), "utf8")).overlay;
     const childrenOf = (el) => el.calls.filter(([m]) => m === "child").map(([, c]) => c);
@@ -1631,6 +1671,8 @@ async function main() {
     view.enterSettings("compaction", cx);
     press("tab");
     assert.equal(view.settingsTab, "handoff");
+    view.stepTab(1, cx); // the same keypress, delivered again through keys.json
+    assert.equal(view.settingsTab, "handoff", "one keypress switches once");
     press("left");
     press("down");
     press("enter");
@@ -1645,6 +1687,7 @@ async function main() {
     view.settingsIndex.compaction = model.settingsRows("compaction", data).findIndex((r) => r.id === "prompt");
     press("enter");
     assert.equal(view.settingsDialogs.at(-1).index, 1, "opens on the active preset");
+    view.lastTabAt = 0;
     view.stepTab(1, cx);
     assert.equal(view.settingsDialogs.at(-1).index, 2);
     view.stepTab(-1, cx);
