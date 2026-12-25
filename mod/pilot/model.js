@@ -483,11 +483,13 @@ export function layoutStrip(widths, activeIndex, viewportW, gap = 6) {
 }
 
 // Home chord menu definition.
-export function buildHomeSections(agentId, { skillCount = 0, agentCount = 0, machine = null } = {}) {
+export function buildHomeSections(agentId, { skillCount = 0, agentCount = 0, machine = null, defaultPlacement = "split" } = {}) {
   const adapter = adapterFor(agentId);
   const sess = adapter.session;
   const hasAgent = agentId !== "shell";
   const handoffBlocked = !hasAgent ? "no agent session" : machine ? "local sessions only" : "";
+  const isPi = agentId === "pi";
+  const shiftPlacement = defaultPlacement === "tab" ? "split" : "tab";
 
   return [
     {
@@ -584,22 +586,49 @@ export function buildHomeSections(agentId, { skillCount = 0, agentCount = 0, mac
           items: [
             { key: "s", label: "Resume session", description: hasAgent ? `pick ${AGENTS[agentId].label} session` : "pick recent agent session", kind: "sessions" },
             { key: "n", label: "New session", description: sess.new ?? "not mapped", disabled: !sess.new, kind: "action", action: { type: "send", text: sess.new } },
-            { key: "c", label: "Compact", description: sess.compact ?? "not mapped", disabled: !sess.compact, kind: "action", action: { type: "send", text: sess.compact } },
-            { key: "q", label: "Exit agent", description: sess.quit ?? "not mapped", disabled: !sess.quit, kind: "action", action: { type: "send", text: sess.quit } },
             {
-              key: "o",
-              label: "Handoff",
-              description: handoffBlocked || "split; ⇧ tab",
-              kind: "handoff",
-              placement: "split",
-              shiftPlacement: "tab",
-              disabled: Boolean(handoffBlocked),
+              key: "c",
+              label: "Compaction",
+              description: "compact, handoff & settings",
+              kind: "group",
+              items: [
+                {
+                  key: "c",
+                  label: "Compact now",
+                  description: !sess.compact ? "not mapped" : isPi ? `${sess.compact}; ⇧ add focus` : sess.compact,
+                  disabled: !sess.compact,
+                  kind: "action",
+                  action: { type: "send", text: sess.compact },
+                  ...(isPi ? { shiftAction: { type: "stage", text: `${sess.compact} ` } } : {}),
+                },
+                {
+                  key: "h",
+                  label: "Handoff",
+                  description: handoffBlocked || `${defaultPlacement}; ⇧ ${shiftPlacement}`,
+                  kind: "handoff",
+                  placement: defaultPlacement,
+                  shiftPlacement,
+                  disabled: Boolean(handoffBlocked),
+                },
+                { key: "p", label: "Prepare summary", description: isPi ? "warm background summary now" : "Pi only", disabled: !isPi, kind: "action", action: { type: "send", text: "/compact-model prepare" } },
+                { key: "s", label: "Status", description: isPi ? "models, thresholds & background state" : "Pi only", disabled: !isPi, kind: "action", action: { type: "send", text: "/compact-model" } },
+                { key: "o", label: "Compaction settings", description: "model, thresholds, exit & prompt", kind: "compaction-settings", initialTab: "compaction" },
+                { key: "d", label: "Handoff settings", description: "placement, model & context", kind: "compaction-settings", initialTab: "handoff" },
+              ],
             },
+            { key: "q", label: "Exit agent", description: sess.quit ?? "not mapped", disabled: !sess.quit, kind: "action", action: { type: "send", text: sess.quit } },
           ],
         },
       ],
     },
   ];
+}
+
+// Rows of an open submenu, found by its key path so they always reflect current options.
+export function groupItems(sections, path) {
+  let items = sections.flatMap((sec) => sec.items);
+  for (const key of path) items = items.find((it) => it.kind === "group" && it.key === key)?.items ?? [];
+  return items;
 }
 
 export function flattenSections(sections) {
@@ -983,6 +1012,7 @@ export function menuChordHit(rows, keyChar, { shift = false } = {}) {
   const ch = keyChar.toLowerCase();
   const row = (rows ?? []).find((r) => !r.isSection && !r.disabled && r.key === ch);
   if (!row) return null;
+  if (shift && row.shiftAction) return { row: { ...row, action: row.shiftAction }, placement: null };
   if (shift) return row.shiftPlacement ? { row, placement: row.shiftPlacement } : null;
   return { row, placement: row.placement ?? null };
 }
@@ -1327,7 +1357,7 @@ export function handoffArgv(target, dir, prompt) {
 // verified roster. Switching sends the harness's own slash commands to the focused terminal.
 
 export const THINKING_SHORTCUTS = { o: "off", i: "minimal", l: "low", m: "medium", h: "high", x: "xhigh", a: "max" };
-const PI_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const PI_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const TIER_ORDER = ["workhorse", "frontier", "budget"];
 export const TIER_LABELS = { workhorse: "Workhorse", frontier: "Frontier", budget: "Budget" };
 
@@ -2343,4 +2373,285 @@ export function formatAgentTag(entry, agentId) {
   if (agentId === "pi") return `@${clean} - ${address} `;
   const safe = clean.replace(/[^\p{L}\p{N}\p{M} _.,:+=/-]+/gu, " ").replace(/\s+/g, " ").trim() || address;
   return `@${safe} - ${address} `;
+}
+
+export function handoffSettingsRows({ effective: config, userOverrides }, models) {
+  const fixed = config.fixedModel;
+  const overrides = Object.keys(userOverrides).length;
+  const toggle = (id, label, help) => ({ id, label, value: onOff(config[id]), help, activate: () => ({ save: { [id]: !config[id] } }) });
+  const selections = { ask: "Ask every time", current: "Current session", fixed: "Fixed model" };
+
+  return [
+    {
+      id: "defaultPlacement", label: "Default placement", value: config.defaultPlacement === "tab" ? "Tab" : "Split",
+      help: "Where a handoff opens the new session. Shift opens it the other way once.",
+      activate: () => ({ save: { defaultPlacement: cycled(["split", "tab"], config.defaultPlacement) } }),
+    },
+    {
+      id: "modelSelection", label: "Model selection", value: selections[config.modelSelection],
+      help: "Used by /handoff in Pi. Ask opens a picker, Current keeps the session's model, Fixed uses the model below.",
+      activate: () => {
+        const modelSelection = cycled(HANDOFF_MODEL_SELECTIONS, config.modelSelection);
+        return { save: { modelSelection }, ...(modelSelection === "fixed" && !fixed ? { notice: "Pick a fixed model below. Until then, handoff asks." } : {}) };
+      },
+    },
+    {
+      id: "fixedModel", label: "Fixed model", value: fixed ? describeModel({ ...fixed, model: `${fixed.provider}/${fixed.model}` }) : "Not set",
+      help: "Used by /handoff in Pi when model selection is Fixed model.",
+      activate: () => modelPicker("Fixed handoff model", models, fixed && `${fixed.provider}/${fixed.model}`, (ref) => {
+        const slash = ref.indexOf("/");
+        const base = { provider: ref.slice(0, slash), model: ref.slice(slash + 1) };
+        return {
+          picker: {
+            title: "Thinking level",
+            options: ["default", ...PI_THINKING].map((level) => ({
+              label: level,
+              selected: level === (fixed?.thinking ?? "default"),
+              effect: {
+                save: { fixedModel: { ...base, ...(level === "default" ? {} : { thinking: level }) } },
+                ...(config.modelSelection === "fixed" ? {} : { notice: "Saved. Set model selection to Fixed model to use it." }),
+              },
+            })),
+          },
+        };
+      }),
+    },
+    toggle("includeGitState", "Include git state", "Add the branch and changed files to the handoff."),
+    toggle("includeWorkingFiles", "Include working files", "List the files this session touched last."),
+    {
+      id: "maxWorkingFiles", label: "Max working files", value: String(config.maxWorkingFiles),
+      help: "How many recent files to list.",
+      activate: () => ({ save: { maxWorkingFiles: cycled([3, 5, 10, 15], config.maxWorkingFiles) } }),
+    },
+    toggle("includeTasks", "Include tasks", "Used by /handoff in Pi. Carry the session's task list over to the new one."),
+    toggle("saveArtifact", "Save handoff artifact", "Used by /handoff in Pi. Pilot always saves the transcript, because the new session reads it."),
+    {
+      id: "reset", label: "Reset to defaults", value: overrides ? `${overrides} changed` : "Using defaults",
+      help: "Delete the handoff settings file.",
+      activate: () => (overrides ? { reset: true, notice: "Back to the defaults." } : { notice: "Already using the defaults." }),
+    },
+  ];
+}
+
+export function settingsRows(tab, data) {
+  if (!data) return [];
+  return tab === "handoff" ? handoffSettingsRows(data.handoff, data.compaction.models) : compactionSettingsRows(data.compaction);
+}
+
+// Options matching every query word, plus the typed provider/model when the picker takes custom values.
+export function filterPickerOptions(picker, query = "") {
+  const text = query.trim();
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  const hits = picker.options.filter((o) => words.every((w) => `${o.label} ${o.detail ?? ""}`.toLowerCase().includes(w)));
+  const effect = text && picker.custom?.(text);
+  const known = picker.options.some((o) => (o.detail ?? "").split(" · ")[0] === text);
+  return effect && !known ? [...hits, { label: "Use custom model", detail: text, effect }] : hits;
+}
+
+// ---- Compaction and handoff settings ----
+// A row's activate() returns one effect for the view to carry out:
+//   { save: patch, notice? } | { reset: true } | { notice }
+//   | { picker: { title, options: [{ label, detail?, selected?, effect }], custom?: text => effect | null } }
+//   | { input: { title, hint, value, multiline?, parse: text => effect } }
+
+export const COMPACTION_REASONS = ["manual", "threshold", "overflow"];
+export const HANDOFF_MODEL_SELECTIONS = ["ask", "current", "fixed"];
+export const HANDOFF_DEFAULTS = Object.freeze({
+  defaultPlacement: "split",
+  modelSelection: "ask",
+  includeGitState: true,
+  includeWorkingFiles: true,
+  maxWorkingFiles: 5,
+  includeTasks: true,
+  saveArtifact: true,
+});
+export const SETTINGS_TABS = [{ id: "compaction", label: "Compaction" }, { id: "handoff", label: "Handoff" }];
+
+const REASON_SETS = [
+  ["All (manual, threshold, overflow)", ["manual", "threshold", "overflow"]],
+  ["Threshold + overflow", ["threshold", "overflow"]],
+  ["Manual + threshold", ["manual", "threshold"]],
+  ["Manual only", ["manual"]],
+  ["Threshold only", ["threshold"]],
+  ["Overflow only", ["overflow"]],
+];
+
+// Default placement from the text of pi-handoff.json; "split" when it is missing or invalid.
+export function handoffPlacementFrom(text) {
+  try {
+    return JSON.parse(text)?.defaultPlacement === "tab" ? "tab" : "split";
+  } catch {
+    return "split";
+  }
+}
+
+export function parseTokenCount(text) {
+  const m = /^(\d+(?:\.\d+)?)\s*(k)?$/i.exec(String(text ?? "").trim().replace(/[,_]/g, ""));
+  return m ? Math.round(Number(m[1]) * (m[2] ? 1000 : 1)) : NaN;
+}
+
+export const formatTokenCount = (n) => (n % 1000 === 0 ? `${n / 1000}k tokens` : `${n} tokens`);
+
+const onOff = (v) => (v ? "On" : "Off");
+const cycled = (values, current) => values[(values.indexOf(current) + 1) % values.length];
+const describeModel = (m) => `${m.model}${m.thinking ? ` (${m.thinking})` : ""}`;
+
+function modelPicker(title, models, current, onPick) {
+  return {
+    picker: {
+      title,
+      options: models.map((m) => {
+        const ref = `${m.provider}/${m.model}`;
+        return { label: m.label, detail: [ref, TIER_LABELS[m.tier]].filter(Boolean).join(" · "), selected: ref === current, effect: onPick(ref) };
+      }),
+      custom: (text) => (/^[^/\s]+\/\S+$/.test(text) ? onPick(text) : null),
+    },
+  };
+}
+
+// Presets plus "Custom…", which opens an input. `check` returns a problem or "".
+function numberPicker({ title, current, off, presets, format, hint, parse, check, save }) {
+  const resolve = (value) => {
+    const problem = check(value);
+    return problem ? { notice: `Not saved: ${problem}` } : { save: save(value) };
+  };
+  const options = [
+    ...(off ? [{ label: off, selected: current === undefined, effect: { save: save(null) } }] : []),
+    ...presets.map((value) => ({ label: format(value), selected: value === current, effect: resolve(value) })),
+  ];
+  const isCustom = current !== undefined && !presets.includes(current);
+  options.push({
+    label: "Custom…",
+    detail: isCustom ? format(current) : "",
+    selected: isCustom,
+    effect: { input: { title, hint, value: isCustom ? String(current) : "", parse: (text) => resolve(parse(text)) } },
+  });
+  return { picker: { title, options } };
+}
+
+export function compactionSettingsRows({ editable: config, userOverrides, models }) {
+  const [primary, ...fallbacks] = config.models;
+  const { backgroundThresholdPercent: background, hardThresholdPercent: hard, compactOnExitMinTokens: exit } = config;
+  const overrides = Object.keys(userOverrides).length;
+  const withPrimary = (fn) => () => (primary ? fn() : { notice: "Pick a primary model first." });
+  const percent = (value) => `${value}%`;
+  const parsePercent = (text) => Number(text.trim().replace(/\s*%$/, "") || NaN);
+  const inRange = (value) => (value >= 10 && value <= 99 ? "" : "enter a number from 10 to 99.");
+  const reasons = COMPACTION_REASONS.filter((r) => config.reasons.includes(r)).join();
+  const reasonIndex = REASON_SETS.findIndex(([, set]) => set.join() === reasons);
+
+  return [
+    {
+      id: "enabled", label: "Custom model", value: onOff(config.enabled),
+      help: "Write compaction summaries with the models below. Off uses the session model.",
+      activate: withPrimary(() => ({ save: { enabled: !config.enabled } })),
+    },
+    {
+      id: "model", label: "Primary model", value: primary?.model ?? "Not set",
+      help: "The model that writes the summary. A small, fast model is usually enough.",
+      activate: () => modelPicker("Primary model", models, primary?.model, (model) => ({
+        save: { models: [{ ...primary, model }, ...fallbacks.filter((m) => m.model !== model)] },
+      })),
+    },
+    {
+      id: "thinking", label: "Primary thinking", value: primary?.thinking ?? "default",
+      help: "Thinking level for the primary model. Default leaves it to the provider.",
+      activate: withPrimary(() => {
+        const level = cycled(["default", ...PI_THINKING], primary.thinking ?? "default");
+        return { save: { models: [{ model: primary.model, ...(level === "default" ? {} : { thinking: level }) }, ...fallbacks] } };
+      }),
+    },
+    {
+      id: "fallbacks", label: "Fallback models",
+      value: fallbacks.length ? `${fallbacks.length}: ${fallbacks.map(describeModel).join(", ")}` : "None",
+      help: "Tried in order when the primary model fails. The session model is always the last resort.",
+      activate: withPrimary(() => ({
+        picker: {
+          title: "Fallback models",
+          options: [
+            {
+              label: "Add a model…",
+              effect: modelPicker("Add fallback model", models.filter((m) => !config.models.some((c) => c.model === `${m.provider}/${m.model}`)), "", (model) => (
+                config.models.some((m) => m.model === model) ? { notice: `${model} is already in the list.` } : { save: { models: [...config.models, { model }] } }
+              )),
+            },
+            ...fallbacks.map((m, i) => ({ label: "Remove", detail: describeModel(m), effect: { save: { models: [primary, ...fallbacks.filter((_, j) => j !== i)] } } })),
+            ...(fallbacks.length ? [{ label: "Clear all", effect: { save: { models: [primary] } } }] : []),
+          ],
+        },
+      })),
+    },
+    {
+      id: "background", label: "Background summary", value: background === undefined ? "Off" : percent(background),
+      help: "Start the summary early, at this much context, so compaction does not have to wait. Must be below the hard threshold.",
+      activate: () => numberPicker({
+        title: "Background summary", current: background, off: "Off", presets: [45, 50, 55, 60, 65], format: percent,
+        hint: "Percent of the context window, 10 to 99", parse: parsePercent,
+        check: (v) => inRange(v) || (hard !== undefined && v >= hard ? `it must be below the hard threshold (${hard}%).` : ""),
+        save: (v) => ({ backgroundThresholdPercent: v }),
+      }),
+    },
+    {
+      id: "hard", label: "Hard threshold", value: hard === undefined ? "Pi default" : percent(hard),
+      help: "Compact once context reaches this share of the window. Must be above the background summary.",
+      activate: () => numberPicker({
+        title: "Hard threshold", current: hard, off: "Pi default", presets: [65, 70, 75, 80, 85], format: percent,
+        hint: "Percent of the context window, 10 to 99", parse: parsePercent,
+        check: (v) => inRange(v) || (background !== undefined && v <= background ? `it must be above the background summary (${background}%).` : ""),
+        save: (v) => ({ hardThresholdPercent: v }),
+      }),
+    },
+    {
+      id: "exit", label: "Compact on exit", value: exit === undefined ? "Off" : formatTokenCount(exit),
+      help: "When you quit, compact sessions of at least this size in the background, so a resume starts small.",
+      activate: () => numberPicker({
+        title: "Compact on exit", current: exit, off: "Off", presets: [50_000, 100_000, 150_000, 200_000], format: formatTokenCount,
+        hint: "Tokens, for example 120k", parse: parseTokenCount,
+        check: (v) => (v > 0 ? "" : "enter a number of tokens, such as 120k."),
+        save: (v) => ({ compactOnExitMinTokens: v }),
+      }),
+    },
+    {
+      id: "reasons", label: "Reasons", value: REASON_SETS[reasonIndex]?.[0] ?? "None",
+      help: "Which compactions use the custom model: /compact, the threshold, or a context overflow.",
+      activate: () => ({ save: { reasons: REASON_SETS[(reasonIndex + 1) % REASON_SETS.length][1] } }),
+    },
+    {
+      id: "timeout", label: "Attempt timeout", value: `${config.attemptTimeoutSeconds}s`,
+      help: "How long each model may take before the next one is tried.",
+      activate: () => numberPicker({
+        title: "Attempt timeout", current: config.attemptTimeoutSeconds, presets: [30, 60, 90, 120, 180], format: (v) => `${v}s`,
+        hint: "Seconds", parse: (text) => Number(text.trim().replace(/\s*s$/i, "") || NaN),
+        check: (v) => (Number.isFinite(v) && v > 0 ? "" : "enter a positive number of seconds."),
+        save: (v) => ({ attemptTimeoutSeconds: v }),
+      }),
+    },
+    {
+      id: "prompt", label: "Summary prompt", value: config.promptFile ? `File: ${config.promptFile}` : config.prompt ? "Custom inline" : "Pi default",
+      help: "Instructions for the summary. The first message, file lists and session pointer are always added.",
+      activate: () => {
+        const field = (key, title, hint, multiline) => ({
+          input: {
+            title, hint, multiline, value: config[key] ?? "",
+            parse: (text) => (text.trim() ? { save: { [key]: multiline ? text : text.trim() } } : { notice: "Not saved: it is empty. Pick Pi default to remove a custom prompt." }),
+          },
+        });
+        return {
+          picker: {
+            title: "Summary prompt",
+            options: [
+              { label: "Pi default", selected: !config.prompt && !config.promptFile, effect: { save: { prompt: null, promptFile: null } } },
+              { label: "Set prompt file path", detail: config.promptFile ?? "", selected: Boolean(config.promptFile), effect: field("promptFile", "Prompt file path", "~/.pi/agent/prompts/compaction.md", false) },
+              { label: "Edit inline prompt", selected: Boolean(config.prompt), effect: field("prompt", "Summary prompt", "Instructions for the summary…", true) },
+            ],
+          },
+        };
+      },
+    },
+    {
+      id: "reset", label: "Reset overrides", value: overrides ? `${overrides} changed` : "Using profile defaults",
+      help: "Delete the override file and go back to the profile defaults in settings.json.",
+      activate: () => (overrides ? { reset: true, notice: "Back to the profile defaults." } : { notice: "Already using the profile defaults." }),
+    },
+  ];
 }

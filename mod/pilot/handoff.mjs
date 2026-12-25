@@ -25,6 +25,7 @@ import {
   parseGitPorcelain,
   workingFiles,
 } from "./model.js";
+import { loadHandoffConfig } from "./compaction-settings.mjs";
 import { resolveTerminalSession } from "./session-extract.mjs";
 
 const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024;
@@ -114,12 +115,13 @@ export function prepareHandoff(opts) {
     throw new Error(`No conversation to hand off in this ${AGENTS[source]?.label ?? source} session.`);
   }
 
+  const config = opts.config ?? loadHandoffConfig();
   const ctx = {
     goal: opts.goal,
     source,
     sessionRef: session.file || session.sessionId || "",
-    git: readGitState(cwd),
-    workingFiles: workingFiles(turns),
+    git: config.includeGitState ? readGitState(cwd) : null,
+    workingFiles: config.includeWorkingFiles ? workingFiles(turns, config.maxWorkingFiles) : [],
     turns,
     artifactPath: "",
   };

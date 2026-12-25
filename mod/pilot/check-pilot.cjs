@@ -2,7 +2,7 @@
 // Unit checks for Pilot (model.js + session-extract.mjs + session-index.mjs).
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } = require("node:fs");
 const { registerHooks } = require("node:module");
 const net = require("node:net");
 const { tmpdir } = require("node:os");
@@ -73,7 +73,7 @@ async function loadPilotView() {
   const constants = (names, value) => names.map((n) => `export const ${n} = () => (${value});`).join("\n");
   const host = {
     "gpui-kit": "export class View {}\nconst e = globalThis.__recordElement;\nexport { e as div, e as image, e as svg };",
-    "gpui-base": `const e = globalThis.__recordElement;\nconst c = { new: e, markdown: e };\nexport { e as h_flex, e as v_flex, c as Input, c as InputState, c as ScrollHandle, c as TextView };`,
+    "gpui-base": `const e = globalThis.__recordElement;\nconst c = { new: e, markdown: e };\nexport { e as h_flex, e as v_flex, c as Input, c as InputState, c as ScrollHandle, c as Textarea, c as TextareaState, c as TextView };`,
     herdr: [
       constants(["agents", "panes", "spaces", "terminals"], "[]"),
       constants(["settings", "props", "shared"], "{}"),
@@ -127,18 +127,37 @@ async function main() {
     assert.equal(model.detectAgent({ foreground: { argv: ["-zsh"] } }), "shell");
   });
 
-  test("handoff row sits under Session with o / shift-o and is off for shell and remote", () => {
-    const rowsOf = (sections) => model.flattenSections(sections).flatMap((r) => (r.kind === "group" ? r.items : [r]));
-    const find = (sections) => rowsOf(sections).find((r) => r.kind === "handoff");
+  const compactionRows = (agent, opts) => model.groupItems(model.buildHomeSections(agent, opts), ["s", "c"]);
+
+  test("Session holds four rows and Compaction holds the rest", () => {
+    const keys = (rows) => rows.map((r) => r.key).join("");
+    assert.equal(keys(model.groupItems(model.buildHomeSections("pi"), ["s"])), "sncq");
+    const pi = compactionRows("pi");
+    assert.equal(keys(pi), "chpsod");
+    assert.deepEqual(model.menuChordHit(pi, "C", { shift: true }).row.action, { type: "stage", text: "/compact " });
+    assert.equal(model.menuChordHit(pi, "p").row.action.text, "/compact-model prepare");
+    assert.equal(model.menuChordHit(pi, "s").row.action.text, "/compact-model");
+    assert.deepEqual(pi.slice(4).map((r) => r.initialTab), ["compaction", "handoff"]);
+    const claude = compactionRows("claude");
+    assert.equal(model.menuChordHit(claude, "C", { shift: true }), null);
+    assert.deepEqual(claude.filter((r) => r.description === "Pi only" && r.disabled).map((r) => r.key), ["p", "s"]);
+    assert.ok(compactionRows("shell")[0].disabled, "nothing to compact in a shell");
+  });
+
+  test("handoff row follows the saved default placement and is off for shell and remote", () => {
+    const find = (sections) => model.groupItems(sections, ["s", "c"]).find((r) => r.kind === "handoff");
+    const swapped = find(model.buildHomeSections("pi", { defaultPlacement: model.handoffPlacementFrom('{"defaultPlacement":"tab"}') }));
+    assert.deepEqual([swapped.placement, swapped.shiftPlacement, swapped.description], ["tab", "split", "tab; ⇧ split"]);
+    for (const text of ["", "null", '{"defaultPlacement":"window"}']) assert.equal(model.handoffPlacementFrom(text), "split");
     const row = find(model.buildHomeSections("pi"));
     assert.ok(row, "handoff row exists");
-    assert.equal(row.key, "o");
+    assert.equal(row.key, "h");
     assert.equal(row.placement, "split");
     assert.equal(row.shiftPlacement, "tab");
     assert.ok(find(model.buildHomeSections("shell")).disabled);
     assert.ok(find(model.buildHomeSections("pi", { machine: "work" })).disabled);
-    assert.deepEqual(model.menuChordHit([row], "O", { shift: true }), { row, placement: "tab" });
-    assert.deepEqual(model.menuChordHit([row], "o"), { row, placement: "split" });
+    assert.deepEqual(model.menuChordHit([row], "H", { shift: true }), { row, placement: "tab" });
+    assert.deepEqual(model.menuChordHit([row], "h"), { row, placement: "split" });
   });
 
   test("handoff normalizes turns per harness and keeps edited files", () => {
@@ -377,7 +396,8 @@ async function main() {
     const checkItems = (items, path) => {
       const seen = new Set();
       for (const item of items) {
-        assert.ok(!reserved.has(item.key), `${path}: key '${item.key}' collides with Vim h/j/l`);
+        // Handoff takes `h` as in Pi's leader menu; Left and Esc still go back.
+        if (item.kind !== "handoff") assert.ok(!reserved.has(item.key), `${path}: key '${item.key}' collides with Vim h/j/l`);
         if (path !== "root") assert.notEqual(item.key, "k", `${path}: submenu key 'k' collides with Vim k`);
         assert.ok(!seen.has(item.key), `${path}: duplicate key '${item.key}'`);
         seen.add(item.key);
@@ -1375,6 +1395,138 @@ async function main() {
       const needed = column.reduce((sum, el) => sum + arg(el, "h"), 2 * arg(root, "border"));
       assert.ok(needed <= overlay.height, `${name}: needs ${needed}px, overlay is ${overlay.height}px`);
     }
+  });
+
+  // A throwaway Pi agent folder. Nothing here touches the real ~/.pi.
+  const settings = await import("./compaction-settings.mjs");
+  const handoff = await import("./handoff.mjs");
+  const withPiHome = (fn) => {
+    const root = mkdtempSync(join(tmpdir(), "pilot-settings-"));
+    const agent = join(root, "agent");
+    const project = join(root, "project");
+    mkdirSync(agent);
+    mkdirSync(join(project, ".pi"), { recursive: true });
+    const env = { PI_CODING_AGENT_DIR: agent };
+    const put = (path, value) => writeFileSync(join(root, path), typeof value === "string" ? value : JSON.stringify(value));
+    const load = () => settings.loadSettings({ cwd: project, env });
+    try {
+      fn({ agent, project, env, put, load });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  test("compaction settings layer profile, overrides and a trusted project", () => withPiHome(({ project, env, put, load }) => {
+    const profile = { models: [{ model: "a/one" }], thresholdPercent: 70, prompt: "profile" };
+    put("agent/settings.json", { compactionModel: profile });
+    settings.saveCompaction({ hardThresholdPercent: 80, promptFile: "p.md" }, env);
+    const { compaction } = load();
+    assert.equal(compaction.profileDefaults.hardThresholdPercent, 70);
+    assert.equal(compaction.effective.hardThresholdPercent, 80);
+    assert.equal(compaction.effective.promptFile, "p.md", "promptFile replaces the profile prompt");
+    assert.equal(compaction.effective.prompt, undefined);
+
+    put("project/.pi/settings.json", { compactionModel: { model: "b/two" } });
+    assert.equal(load().compaction.hasProjectOverride, false, "untrusted project is ignored");
+    put("agent/trust.json", { [realpathSync(project)]: true });
+    assert.deepEqual(load().compaction.effective.models, [{ model: "b/two" }]);
+    assert.deepEqual(load().compaction.editable.models, [{ model: "a/one" }], "the UI edits the user's values");
+    put("project/.pi/settings.json", { compactionModel: false });
+    assert.equal(load().compaction.effective, null);
+  }));
+
+  test("compaction saves are strict, keep other fields and never touch settings.json", () => withPiHome(({ agent, env, put, load }) => {
+    const profile = JSON.stringify({ compactionModel: { model: "a/one", backgroundThresholdPercent: 55, hardThresholdPercent: 70 } });
+    put("agent/settings.json", profile);
+    const file = join(agent, "pi-compaction-model.json");
+    const bad = [
+      [{ hardThresholdPercent: 55 }, /must be below/], [{ backgroundThresholdPercent: 70 }, /must be below/],
+      [{ hardThresholdPercent: 100 }, /10 to 99/], [{ models: [] }, /at least one/], [{ models: [{ model: "bare" }] }, /provider\/model/],
+      [{ reasons: ["never"] }, /reasons/], [{ nope: 1 }, /Unknown setting/], [{ prompt: "x", promptFile: "y" }, /not both/],
+    ];
+    for (const [patch, message] of bad) assert.throws(() => settings.saveCompaction(patch, env), message);
+    assert.ok(!existsSync(file), "a rejected save writes nothing");
+
+    settings.saveCompaction({ backgroundThresholdPercent: null }, env);
+    settings.saveCompaction({ hardThresholdPercent: 50, compactOnExitMinTokens: 120000 }, env);
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { backgroundThresholdPercent: null, hardThresholdPercent: 50, compactOnExitMinTokens: 120000 });
+    assert.equal(load().compaction.effective.backgroundThresholdPercent, undefined, "null turns off a profile default");
+    assert.deepEqual(readdirSync(agent).sort(), ["pi-compaction-model.json", "settings.json"], "no temp files left");
+    assert.equal(readFileSync(join(agent, "settings.json"), "utf8"), profile);
+
+    put("agent/pi-compaction-model.json", "{broken");
+    assert.throws(() => settings.saveCompaction({ enabled: false }, env), /not a JSON object/);
+    assert.equal(readFileSync(file, "utf8"), "{broken", "an unreadable file is not overwritten");
+    const cli = spawnSync(process.execPath, [join(__dirname, "compaction-settings.mjs"), "reset-compaction"], { encoding: "utf8", env: { ...process.env, ...env } });
+    assert.deepEqual(JSON.parse(cli.stdout).compaction.userOverrides, {});
+    assert.ok(!existsSync(file));
+  }));
+
+  test("handoff settings save, fall back per field and shape the artifact", () => withPiHome(({ project, env, put, load }) => {
+    settings.saveHandoff({ defaultPlacement: "tab", fixedModel: { provider: "a", model: "one", thinking: "low" } }, env);
+    settings.saveHandoff({ fixedModel: null }, env);
+    assert.deepEqual(load().handoff.userOverrides, { defaultPlacement: "tab" });
+    assert.throws(() => settings.saveHandoff({ maxWorkingFiles: 0 }, env), /1 to 50/);
+    put("agent/pi-handoff.json", { maxWorkingFiles: "many", includeTasks: false });
+    assert.deepEqual(load().handoff.effective, { ...model.HANDOFF_DEFAULTS, includeTasks: false });
+
+    const edits = ["/r/a.js", "/r/b.js"].map((path) => ({ type: "toolCall", name: "edit", arguments: { path } }));
+    put("project/s.jsonl", [
+      { role: "user", content: [{ type: "text", text: "fix it" }] },
+      { role: "assistant", content: [{ type: "text", text: "done" }, ...edits] },
+    ].map((message) => JSON.stringify({ type: "message", message })).join("\n"));
+    execFileSync("git", ["init", "-q", "-b", "flag-branch", project]);
+    const prompt = (config) => handoff.prepareHandoff({
+      file: join(project, "s.jsonl"), agent: "pi", cwd: project, target: "pi", artifactDir: join(project, "out"), config: { ...model.HANDOFF_DEFAULTS, ...config },
+    }).argv.join("\n");
+    const listed = (text) => ["/r/a.js", "/r/b.js"].filter((path) => text.includes(path)).length;
+    assert.match(prompt({}), /flag-branch/);
+    assert.equal(listed(prompt({})), 2);
+    assert.doesNotMatch(prompt({ includeGitState: false }), /flag-branch/);
+    assert.equal(listed(prompt({ maxWorkingFiles: 1 })), 1);
+    assert.equal(listed(prompt({ includeWorkingFiles: false })), 0);
+  }));
+
+  test("settings rows cycle, validate and report through effects", () => {
+    const data = {
+      compaction: { editable: { enabled: true, models: [{ model: "a/one", thinking: "low" }], reasons: ["manual", "threshold", "overflow"], attemptTimeoutSeconds: 90, backgroundThresholdPercent: 55, hardThresholdPercent: 70 }, userOverrides: {}, models: [{ label: "One", provider: "a", model: "one", tier: "fast" }] },
+      handoff: { effective: model.HANDOFF_DEFAULTS, userOverrides: {} },
+    };
+    const act = (tab, id) => model.settingsRows(tab, data).find((r) => r.id === id).activate();
+    assert.deepEqual(act("compaction", "thinking"), { save: { models: [{ model: "a/one", thinking: "medium" }] } });
+    assert.deepEqual(act("compaction", "reasons"), { save: { reasons: ["threshold", "overflow"] } });
+    const background = act("compaction", "background").picker.options;
+    assert.deepEqual(background.find((o) => o.label === "Off").effect, { save: { backgroundThresholdPercent: null } });
+    const custom = background.at(-1).effect.input.parse;
+    assert.deepEqual(custom("62%"), { save: { backgroundThresholdPercent: 62 } });
+    for (const text of ["70", "abc", ""]) assert.match(custom(text).notice, /^Not saved/);
+    assert.deepEqual(act("compaction", "exit").picker.options.at(-1).effect.input.parse("120k"), { save: { compactOnExitMinTokens: 120000 } });
+    const picker = act("compaction", "model").picker;
+    assert.equal(model.filterPickerOptions(picker, "one").length, 1);
+    assert.deepEqual(model.filterPickerOptions(picker, "b/two").at(-1).effect, { save: { models: [{ model: "b/two", thinking: "low" }] } });
+    assert.deepEqual(act("handoff", "maxWorkingFiles"), { save: { maxWorkingFiles: 10 } });
+    assert.ok(act("handoff", "reset").notice, "nothing to reset");
+
+    // The same data drives the view: tabs, pickers and Back.
+    const cx = { notify() {}, spawn() {}, stop_propagation() {} };
+    const press = (key) => {
+      view.lastBackAt = 0;
+      view.handleSettingsKey({ key, modifiers: {} }, cx);
+      assert.ok(view.render(), `${key}: renders`);
+    };
+    Object.assign(view, { settingsData: data, groupStack: [{ key: "s", label: "Session" }, { key: "c", label: "Compaction" }] });
+    view.enterSettings("compaction", cx);
+    press("tab");
+    assert.equal(view.settingsTab, "handoff");
+    press("left");
+    press("down");
+    press("enter");
+    assert.equal(view.settingsDialogs.at(-1).picker.title, "Primary model");
+    press("escape");
+    assert.equal(view.settingsDialogs.length, 0);
+    press("escape");
+    assert.deepEqual([view.mode, view.groupStack.length], ["menu", 2], "Back lands on the Compaction submenu");
+    view.groupStack = [];
   });
 
   test("Chats search turns daemon-shape results into visible grouped rows", () => {

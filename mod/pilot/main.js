@@ -1,7 +1,7 @@
 // Pilot: fast harness-agnostic chord palette, categorized skill picker, session search, and Plannotator launcher.
 // Works over Pi, Antigravity CLI, Claude Code, Codex, Cursor, OpenCode, and plain shells.
 import { View, div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState, ScrollHandle, TextView } from "gpui-base";
+import { h_flex, v_flex, Input, InputState, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
 import net from "net";
 import {
   theme,
@@ -40,6 +40,11 @@ import {
   cycleThinking,
   emptyStateRows,
   filterChipLabels,
+  filterPickerOptions,
+  groupItems,
+  handoffPlacementFrom,
+  settingsRows,
+  SETTINGS_TABS,
   filterPaletteColumns,
   firstSelectable,
   hasActiveFilters,
@@ -133,6 +138,17 @@ const PILOT_AGENT_KEYS = [
   ["tab", "pilot_agent_next"],
   ["shift-tab", "pilot_agent_prev"],
 ].flatMap(([keystroke, action]) => ["PilotAgents > Input", "PilotAgents"].map((context) => ({ keystroke, action, context })));
+
+// Settings dialogs with a focused Input or Textarea. Enter reaches the Input as `submit` and stays a newline in the
+// Textarea, where Cmd+Enter saves.
+const PILOT_SETTINGS_INPUT_KEYS = [
+  ["escape", "pilot_back"],
+  ["tab", "pilot_settings_next"],
+  ["shift-tab", "pilot_settings_prev"],
+  ["ctrl-j", "pilot_settings_next"],
+  ["ctrl-k", "pilot_settings_prev"],
+  ["cmd-enter", "pilot_settings_confirm"],
+].flatMap(([keystroke, action]) => ["PilotSettings > Input", "PilotSettings"].map((context) => ({ keystroke, action, context })));
 
 const HARNESS_ICONS = {
   agy: { icon: "icons/antigravity.svg", tint: false },
@@ -241,7 +257,7 @@ export default class Pilot extends View {
     this.modelError = null;
     this.modelIndex = 0;
     this.modelThinking = {}; // index -> level picked in this overlay
-    this.groupStack = []; // [{ label, items }]
+    this.groupStack = []; // [{ key, label }]
     this.menuIndex = 0;
     this.query = "";
     this.categoryId = "all";
@@ -382,12 +398,37 @@ export default class Pilot extends View {
       this.launchHandoff(this.handoffPlacement, cx);
     });
 
-    cx.bind_keys([...PILOT_SEARCH_KEYS, ...PILOT_AGENT_KEYS]);
+    this.settingsTab = "compaction";
+    this.settingsData = null; // payload of compaction-settings.mjs
+    this.settingsIndex = { compaction: 0, handoff: 0 };
+    this.settingsDialogs = []; // open pickers and inputs, innermost last
+    this.settingsNotice = "";
+    this.settingsBusy = false;
+    this.settingsScroll = ScrollHandle.new();
+    this.settingsInput = InputState.new({ placeholder: "" });
+    this.settingsInput.on("change", (_e, cx) => {
+      const dialog = this.settingsDialogs.at(-1);
+      const query = this.settingsInput.value();
+      if (!dialog || dialog.query === query) return;
+      dialog.query = query;
+      dialog.index = 0;
+      this.settingsNotice = "";
+      cx.notify();
+    });
+    this.settingsInput.on("submit", (_e, cx) => this.confirmSettings(cx));
+    this.settingsTextarea = TextareaState.new({ placeholder: "Instructions for the summary…", rows: 14 });
+    this.defaultPlacement = "split";
+
+    cx.bind_keys([...PILOT_SEARCH_KEYS, ...PILOT_AGENT_KEYS, ...PILOT_SETTINGS_INPUT_KEYS]);
     this.menuFocus.focus();
 
     if (!checking()) {
       this.hydrateTargetAndSkills(cx);
       this.hydrateSkillUsage(cx);
+      cx.spawn(async (cx) => {
+        this.defaultPlacement = handoffPlacementFrom(await readTextFile(`${home()}/.pi/agent/pi-handoff.json`).catch(() => ""));
+        cx.notify();
+      });
       if (!globalThis.__pilotFastSendWarmed) {
         globalThis.__pilotFastSendWarmed = true;
         const warm = buildFastSendWarmupExec(`${this.scriptsDir()}/terminal-send.c`);
@@ -747,17 +788,14 @@ export default class Pilot extends View {
   }
 
   currentMenuRows() {
-    if (this.groupStack.length > 0) {
-      const top = this.groupStack[this.groupStack.length - 1];
-      return top.items.map((item) => ({ isSection: false, ...item }));
-    }
-    return flattenSections(
-      buildHomeSections(this.target.agent, {
-        skillCount: this.skills.length,
-        agentCount: this.agentEntries.length,
-        machine: this.target.machine,
-      }),
-    );
+    const sections = buildHomeSections(this.target.agent, {
+      skillCount: this.skills.length,
+      agentCount: this.agentEntries.length,
+      machine: this.target.machine,
+      defaultPlacement: this.defaultPlacement,
+    });
+    if (!this.groupStack.length) return flattenSections(sections);
+    return groupItems(sections, this.groupStack.map((g) => g.key)).map((item) => ({ isSection: false, ...item }));
   }
 
   selectableMenuIndices(rows) {
@@ -1156,7 +1194,13 @@ export default class Pilot extends View {
       this.leavePicker(cx);
       return;
     }
-    if (this.mode === "picker" || this.mode === "handoff" || this.mode === "models" || this.mode === "agents") {
+    if (this.mode === "compaction-settings" && this.settingsDialogs.length) {
+      this.settingsDialogs.pop();
+      this.settingsNotice = "";
+      this.focusSettings(cx);
+      return;
+    }
+    if (this.mode === "picker" || this.mode === "handoff" || this.mode === "models" || this.mode === "agents" || this.mode === "compaction-settings") {
       this.leavePicker(cx);
       return;
     }
@@ -1627,6 +1671,140 @@ export default class Pilot extends View {
       );
   }
 
+  // ---- Compaction and handoff settings ----
+  enterSettings(tab, cx) {
+    this.mode = "compaction-settings";
+    this.settingsTab = tab === "handoff" ? "handoff" : "compaction";
+    this.settingsDialogs = [];
+    this.settingsNotice = "";
+    this.focusSettings(cx);
+    this.runSettings(["load"], "", cx);
+  }
+
+  // Run compaction-settings.mjs and show the fresh settings it returns. A failed save keeps the open dialog.
+  runSettings(args, notice, cx) {
+    if (this.settingsBusy || checking()) return;
+    this.settingsBusy = true;
+    // A remote folder has no project settings on this machine.
+    const cwd = this.target.cwd && !this.target.machine ? ["--cwd", this.target.cwd] : [];
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("node", [`${this.scriptsDir()}/compaction-settings.mjs`, ...args, ...cwd], { timeout: 8000 });
+        const data = r.stdout.trim() ? JSON.parse(r.stdout) : null;
+        if (!data?.ok) throw new Error(data?.error || r.stderr.trim() || "Could not load settings");
+        this.settingsData = data;
+        this.defaultPlacement = data.handoff.effective.defaultPlacement;
+        this.settingsNotice = notice;
+        if (args[0] !== "load" && this.mode === "compaction-settings") {
+          this.settingsDialogs = [];
+          this.focusSettings(cx);
+        }
+      } catch (err) {
+        this.settingsNotice = err instanceof Error ? err.message : String(err);
+      } finally {
+        this.settingsBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // Put the keyboard on the innermost dialog, or on the settings list.
+  focusSettings(cx) {
+    const dialog = this.settingsDialogs.at(-1);
+    if (!dialog) this.menuFocus.focus();
+    else if (dialog.input?.multiline) this.settingsTextarea.focus();
+    else {
+      this.settingsInput.set_value(dialog.query);
+      this.settingsInput.focus();
+      if (dialog.input) this.settingsInput.set_selected_range({ start: 0, end: dialog.query.length });
+    }
+    cx.notify();
+  }
+
+  applySettingsEffect(effect, cx) {
+    if (!effect || this.settingsBusy) return;
+    this.settingsNotice = "";
+    if (effect.picker) {
+      const index = Math.max(0, effect.picker.options.findIndex((o) => o.selected));
+      this.settingsDialogs.push({ picker: effect.picker, query: "", index });
+      this.settingsScroll.scroll_to_item(index);
+      this.focusSettings(cx);
+    } else if (effect.input) {
+      this.settingsDialogs.push({ input: effect.input, query: effect.input.value });
+      if (effect.input.multiline) this.settingsTextarea.set_value(effect.input.value);
+      this.focusSettings(cx);
+    } else if (effect.save) {
+      this.runSettings([`save-${this.settingsTab}`, "--json", JSON.stringify(effect.save)], effect.notice ?? "", cx);
+    } else if (effect.reset) {
+      this.runSettings([`reset-${this.settingsTab}`], effect.notice ?? "", cx);
+    } else {
+      this.settingsNotice = effect.notice ?? "";
+    }
+    cx.notify();
+  }
+
+  settingsOptions(dialog) {
+    return filterPickerOptions(dialog.picker, dialog.query);
+  }
+
+  confirmSettings(cx) {
+    const dialog = this.settingsDialogs.at(-1);
+    if (!dialog) {
+      const row = settingsRows(this.settingsTab, this.settingsData)[this.settingsIndex[this.settingsTab]];
+      this.applySettingsEffect(row?.activate(), cx);
+    } else if (dialog.picker) {
+      this.applySettingsEffect(this.settingsOptions(dialog)[dialog.index]?.effect, cx);
+    } else {
+      const state = dialog.input.multiline ? this.settingsTextarea : this.settingsInput;
+      this.applySettingsEffect(dialog.input.parse(state.value()), cx);
+    }
+  }
+
+  moveSettings(delta, cx) {
+    const dialog = this.settingsDialogs.at(-1);
+    if (dialog?.input) return;
+    const count = dialog ? this.settingsOptions(dialog).length : settingsRows(this.settingsTab, this.settingsData).length;
+    if (!count) return;
+    if (dialog) {
+      dialog.index = (dialog.index + delta + count) % count;
+      this.settingsScroll.scroll_to_item(dialog.index);
+    } else {
+      this.settingsIndex[this.settingsTab] = (this.settingsIndex[this.settingsTab] + delta + count) % count;
+      this.settingsNotice = "";
+    }
+    cx.notify();
+  }
+
+  showSettingsTab(id, cx) {
+    if (this.settingsBusy) return;
+    this.settingsTab = id;
+    this.settingsDialogs = [];
+    this.settingsNotice = "";
+    this.focusSettings(cx);
+  }
+
+  handleSettingsKey(e, cx) {
+    const dialog = this.settingsDialogs.at(-1);
+    const { control, platform, alt, shift } = e.modifiers;
+    const plain = !control && !platform && !alt && !shift;
+    const letters = plain && !dialog; // in a dialog, letters are typed text
+    const down = e.key === "down" || (letters && e.key === "j") || (control && (e.key === "j" || e.key === "n"));
+    const up = e.key === "up" || (letters && e.key === "k") || (control && (e.key === "k" || e.key === "p"));
+    if (e.key === "escape" || (!dialog && (e.key === "backspace" || (control && e.key === "h")))) {
+      cx.stop_propagation();
+      this.goBack(cx);
+    } else if ((down || up) && !dialog?.input) {
+      cx.stop_propagation();
+      this.moveSettings(down ? 1 : -1, cx);
+    } else if (!dialog && ["left", "right", "tab"].includes(e.key)) {
+      cx.stop_propagation();
+      this.showSettingsTab(this.settingsTab === "handoff" ? "compaction" : "handoff", cx);
+    } else if (!dialog && (e.key === "enter" || e.key === "space")) {
+      cx.stop_propagation();
+      this.confirmSettings(cx);
+    }
+  }
+
   enterHandoff(placement, cx) {
     if (this.handoffBusy) return;
     this.mode = "handoff";
@@ -1838,7 +2016,11 @@ export default class Pilot extends View {
       return;
     }
     if (item.kind === "handoff") {
-      this.enterHandoff(item.placement || "split", cx);
+      this.enterHandoff(item.placement || this.defaultPlacement, cx);
+      return;
+    }
+    if (item.kind === "compaction-settings") {
+      this.enterSettings(item.initialTab, cx);
       return;
     }
     if (item.kind === "models") {
@@ -1850,7 +2032,7 @@ export default class Pilot extends View {
       return;
     }
     if (item.kind === "group") {
-      this.groupStack.push({ label: item.label, items: item.items });
+      this.groupStack.push({ key: item.key, label: item.label });
       this.menuIndex = 0;
       cx.notify();
       return;
@@ -2487,6 +2669,8 @@ export default class Pilot extends View {
       if (this.modelRoster?.note) parts.push(this.modelRoster.note);
     } else if (this.mode === "agents") {
       parts.push("Tag agent");
+    } else if (this.mode === "compaction-settings") {
+      parts.push("Compaction & Handoff Settings");
     } else {
       for (const g of this.groupStack) parts.push(g.label);
     }
@@ -2599,7 +2783,7 @@ export default class Pilot extends View {
               .child(row.title.toUpperCase());
           }
           const active = idx === lit;
-          const hasSub = row.kind === "group" || row.kind === "picker" || row.kind === "sessions" || row.kind === "agents";
+          const hasSub = row.kind === "group" || row.kind === "picker" || row.kind === "sessions" || row.kind === "agents" || row.kind === "compaction-settings";
           return h_flex()
             .id(`menu-row-${this.groupStack.length}-${row.key}-${idx}`)
             .h(31)
@@ -4906,9 +5090,213 @@ export default class Pilot extends View {
       );
   }
 
+  settingsPill(t, id, label, tone, bg) {
+    return div().id(id).px(7).py(2).rounded(999).flex_none().text_size(10.5).font_medium().bg(bg).text_color(tone).child(label);
+  }
+
+  renderSettingsTabs(t) {
+    const data = this.settingsData;
+    return h_flex()
+      .h(40)
+      .px(14)
+      .gap(6)
+      .flex_none()
+      .items_center()
+      .border_b(1)
+      .border_color(alpha(t.foreground, "0d"))
+      .children(
+        SETTINGS_TABS.map(({ id, label }) => {
+          const active = id === this.settingsTab;
+          const overrides = Object.keys(data?.[id].userOverrides ?? {}).length;
+          return h_flex()
+            .id(`settings-tab-${id}`)
+            .h(24)
+            .px(10)
+            .gap(6)
+            .flex_none()
+            .items_center()
+            .rounded(999)
+            .cursor_pointer()
+            .text_size(11.5)
+            .font_medium()
+            .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+            .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .on_click((_e, cx) => this.showSettingsTab(id, cx))
+            .child(label)
+            .when(overrides > 0, (el) => el.child(div().text_size(10).opacity(0.7).child(`${overrides} changed`)));
+        }),
+      )
+      .child(div().flex_1())
+      .when(this.settingsTab === "compaction" && Boolean(data?.compaction.hasProjectOverride), (el) =>
+        el.child(this.settingsPill(t, "settings-project", "Project settings override some values", t.blocked, alpha(t.blocked, "1c"))),
+      );
+  }
+
+  renderSettingsRow(t, { id, active, label, value, chosen = false, onHover, onClick }) {
+    return h_flex()
+      .id(id)
+      .h(31)
+      .px(10)
+      .gap(12)
+      .rounded(6)
+      .items_center()
+      .flex_none()
+      .cursor_pointer()
+      .when(active, (el) => el.bg(t.selected))
+      .on_hover((over, cx) => {
+        if (over && !active) onHover(cx);
+      })
+      .on_click((_e, cx) => onClick(cx))
+      .child(div().w(170).flex_none().truncate().font_medium().text_color(active ? t.foreground : alpha(t.foreground, "e6")).child(label))
+      .child(div().flex_1())
+      .when(Boolean(value), (el) =>
+        el.child(
+          mono(
+            div()
+              .max_w(440)
+              .px(7)
+              .py(1)
+              .rounded(4)
+              .truncate()
+              .text_size(11)
+              .bg(active ? alpha(t.accent, "22") : alpha(t.foreground, "0a"))
+              .text_color(active ? t.accent : t.muted),
+          ).child(value),
+        ),
+      )
+      .when(chosen, (el) => el.child(div().flex_none().text_size(10).text_color(t.accent).child("●")));
+  }
+
+  renderSettingsDialog(t, dialog) {
+    const { picker, input } = dialog;
+    const column = v_flex()
+      .flex_1()
+      .min_h(0)
+      .key_context("PilotSettings")
+      .on_action("pilot_back", (_e, cx) => {
+        cx.stop_propagation();
+        this.goBack(cx);
+      })
+      .on_action("pilot_settings_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.moveSettings(1, cx);
+      })
+      .on_action("pilot_settings_prev", (_e, cx) => {
+        cx.stop_propagation();
+        this.moveSettings(-1, cx);
+      })
+      .on_action("pilot_settings_confirm", (_e, cx) => {
+        cx.stop_propagation();
+        this.confirmSettings(cx);
+      })
+      .on_key_down((e, cx) => this.handleSettingsKey(e, cx))
+      .child(div().px(16).pt(10).pb(4).flex_none().text_size(12).font_semibold().text_color(t.foreground).child((picker ?? input).title));
+    const field = (el) => el.mx(14).px(8).flex_none().rounded(6).border(1).border_color(alpha(t.foreground, "1c"));
+    if (input?.multiline) {
+      return column.child(field(v_flex()).h(300).py(6).child(Textarea.new(this.settingsTextarea).size_full().text_size(12.5).text_color(t.foreground)));
+    }
+    column.child(field(h_flex()).h(32).items_center().child(Input.new(this.settingsInput).flex_1().h_full().text_size(13).text_color(t.foreground)));
+    if (input) return column.child(div().px(16).py(8).text_size(12).text_color(t.dim).child(input.hint));
+
+    const options = this.settingsOptions(dialog);
+    return column.child(
+      v_flex()
+        .id("settings-options")
+        .flex_1()
+        .min_h(0)
+        .px(10)
+        .py(6)
+        .gap(1)
+        .track_scroll(this.settingsScroll)
+        .overflow_y_scroll()
+        .children(
+          options.length
+            ? options.map((option, i) =>
+                this.renderSettingsRow(t, {
+                  id: `settings-option-${this.settingsDialogs.length}-${i}`,
+                  active: i === dialog.index,
+                  label: option.label,
+                  value: option.detail,
+                  chosen: Boolean(option.selected),
+                  onHover: (cx) => {
+                    dialog.index = i;
+                    cx.notify();
+                  },
+                  onClick: (cx) => this.applySettingsEffect(option.effect, cx),
+                }))
+            : [div().px(10).py(8).text_size(12).text_color(t.dim).child(picker.custom ? "No match. Type a full provider/model to use it." : "No match")],
+        ),
+    );
+  }
+
+  renderSettingsBody(t) {
+    const dialog = this.settingsDialogs.at(-1);
+    const tab = this.settingsTab;
+    const rows = settingsRows(tab, this.settingsData);
+    const index = this.settingsIndex[tab];
+    const help = this.settingsNotice || (dialog ? "" : rows[index]?.help ?? "");
+    const list = () =>
+      v_flex()
+        .id(`settings-rows-${tab}`)
+        .flex_1()
+        .min_h(0)
+        .px(10)
+        .py(6)
+        .gap(1)
+        .overflow_y_scroll()
+        .children(
+          rows.map((row, i) =>
+            this.renderSettingsRow(t, {
+              id: `settings-row-${tab}-${row.id}`,
+              active: i === index,
+              label: row.label,
+              value: row.value,
+              onHover: (cx) => {
+                this.settingsIndex[tab] = i;
+                this.settingsNotice = "";
+                cx.notify();
+              },
+              onClick: (cx) => {
+                this.settingsIndex[tab] = i;
+                this.applySettingsEffect(row.activate(), cx);
+              },
+            })),
+        );
+    const empty = () =>
+      v_flex().flex_1().min_h(0).items_center().justify_center().text_size(12).text_color(t.dim).child(this.settingsNotice ? "Settings unavailable" : "Loading settings…");
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .child(this.renderSettingsTabs(t))
+      .child(dialog ? this.renderSettingsDialog(t, dialog) : rows.length ? list() : empty())
+      .child(
+        h_flex()
+          .h(44)
+          .px(16)
+          .flex_none()
+          .items_center()
+          .border_t(1)
+          .border_color(alpha(t.foreground, "0d"))
+          .text_size(11.5)
+          .line_height("16px")
+          .text_color(this.settingsNotice ? t.foreground : t.dim)
+          .child(div().flex_1().min_w(0).child(help)),
+      );
+  }
+
+  settingsHints() {
+    const dialog = this.settingsDialogs.at(-1);
+    if (!dialog) return [["↑ ↓", "move"], ["↵", "change"], ["← →", "tab"], ["esc", "back"]];
+    if (dialog.picker) return [["↑ ↓", "move"], ["↵", "choose"], ["esc", "back"]];
+    return [[dialog.input.multiline ? "⌘ ↵" : "↵", "save"], ["esc", "cancel"]];
+  }
+
   renderFooter(t) {
     const hints =
-      this.mode === "picker"
+      this.mode === "compaction-settings"
+        ? this.settingsHints()
+        : this.mode === "picker"
         ? [
             ["↵", "open"],
             ["⇧ ↵", "insert"],
@@ -5018,6 +5406,8 @@ export default class Pilot extends View {
     const t = theme();
     const isMenu = this.mode === "menu";
     const isModels = this.mode === "models";
+    const isSettings = this.mode === "compaction-settings";
+    const onListKey = isModels ? this.handleModelKey : isSettings ? this.handleSettingsKey : this.handleMenuKey;
 
     return v_flex()
       .id("pilot-root")
@@ -5030,8 +5420,8 @@ export default class Pilot extends View {
       .shadow_2xl()
       .text_size(13)
       .line_height("18px")
-      .when(isMenu || isModels, (el) =>
-        el.track_focus(this.menuFocus).on_key_down((e, cx) => (isModels ? this.handleModelKey(e, cx) : this.handleMenuKey(e, cx))),
+      .when(isMenu || isModels || (isSettings && !this.settingsDialogs.length), (el) =>
+        el.track_focus(this.menuFocus).on_key_down((e, cx) => onListKey.call(this, e, cx)),
       )
       .child(this.renderHeader(t))
       .child(
@@ -5039,6 +5429,8 @@ export default class Pilot extends View {
           ? this.renderMenuBody(t)
           : isModels
             ? this.renderModelsBody(t)
+          : isSettings
+            ? this.renderSettingsBody(t)
           : this.mode === "skill-detail"
             ? this.renderSkillDetailView(t)
             : this.mode === "sessions"

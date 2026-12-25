@@ -61,8 +61,13 @@ flowchart LR
 | `p` | Plannotator submenu | Diff modes (`r` default, `u` uncommitted, `c` last commit, `b` branch, `m` merge-base), plus `i` Inbox and `a` Archive |
 | `y` | Copy last response | Copies the latest assistant reply to the clipboard |
 | `w` | Save last response | Writes the reply to `ai-artifacts/chat/<timestamp>-<agent>.md` and opens it in Herdr Files |
-| `s` | Session submenu | `s` Resume session, `n` New session, `c` Compact and `q` Exit agent |
+| `s` | Session submenu | `s` Resume session, `n` New session, `c` Compaction submenu and `q` Exit agent |
+| `s` `c` | Compaction submenu | `c` Compact now (`Shift+C` adds focus instructions in Pi), `h` Handoff (`Shift+H` uses the other placement), `p` Prepare summary and `s` Status (Pi only), `o` Compaction settings, `d` Handoff settings |
 | `Esc` | Back / Close | Steps back one view; closes Pilot from the home menu |
+
+### Compaction and handoff settings
+
+The settings view edits the same files as `/compact-model settings` and `/handoff settings` in Pi: `~/.pi/agent/pi-compaction-model.json` and `~/.pi/agent/pi-handoff.json`. It never writes `settings.json`. Pilot's own handoff uses the placement, git state and working files settings. The other handoff settings apply to `/handoff` in Pi.
 
 ## Standalone CLI
 
