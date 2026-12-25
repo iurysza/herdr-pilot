@@ -100,6 +100,11 @@ function projectBadgeColor(name) {
 }
 
 
+const PILOT_TAB_KEYS = ["PilotList", "PilotDetail", "PilotSettings > Textarea"].flatMap((context) => [
+  { keystroke: "tab", action: "pilot_tab_next", context },
+  { keystroke: "shift-tab", action: "pilot_tab_prev", context },
+]);
+
 // Scoped above GPUI's built-in Input keymap so Tab / Shift+Tab / Ctrl+E / Ctrl+S / Ctrl+P / Ctrl+U / Cmd+Shift+Backspace / Cmd+Enter / Esc work while focused.
 const PILOT_SEARCH_KEYS = [
   { keystroke: "tab", action: "pilot_tab_next", context: "PilotSearch > Input" },
@@ -135,16 +140,16 @@ const PILOT_AGENT_KEYS = [
   ["ctrl-j", "pilot_agent_next"],
   ["ctrl-p", "pilot_agent_prev"],
   ["ctrl-k", "pilot_agent_prev"],
-  ["tab", "pilot_agent_next"],
-  ["shift-tab", "pilot_agent_prev"],
+  ["tab", "pilot_tab_next"],
+  ["shift-tab", "pilot_tab_prev"],
 ].flatMap(([keystroke, action]) => ["PilotAgents > Input", "PilotAgents"].map((context) => ({ keystroke, action, context })));
 
 // Settings dialogs with a focused Input or Textarea. Enter reaches the Input as `submit` and stays a newline in the
 // Textarea, where Cmd+Enter saves.
 const PILOT_SETTINGS_INPUT_KEYS = [
   ["escape", "pilot_back"],
-  ["tab", "pilot_settings_next"],
-  ["shift-tab", "pilot_settings_prev"],
+  ["tab", "pilot_tab_next"],
+  ["shift-tab", "pilot_tab_prev"],
   ["ctrl-j", "pilot_settings_next"],
   ["ctrl-k", "pilot_settings_prev"],
   ["cmd-enter", "pilot_settings_confirm"],
@@ -315,6 +320,7 @@ export default class Pilot extends View {
     this.acting = false;
     this.lastBackAt = 0;
     this.lastTabAt = 0;
+    this.lastTabDelta = 0;
     this.lastEditAt = 0;
     this.lastSortAt = 0;
     this.lastPreviewAt = 0;
@@ -419,7 +425,7 @@ export default class Pilot extends View {
     this.settingsTextarea = TextareaState.new({ placeholder: "Instructions for the summary…", rows: 14 });
     this.defaultPlacement = "split";
 
-    cx.bind_keys([...PILOT_SEARCH_KEYS, ...PILOT_AGENT_KEYS, ...PILOT_SETTINGS_INPUT_KEYS]);
+    cx.bind_keys([...PILOT_TAB_KEYS, ...PILOT_SEARCH_KEYS, ...PILOT_AGENT_KEYS, ...PILOT_SETTINGS_INPUT_KEYS]);
     this.menuFocus.focus();
 
     if (!checking()) {
@@ -1214,28 +1220,50 @@ export default class Pilot extends View {
     this.close();
   }
 
+  // Chrome and controls can take focus on press. Restore the mounted target
+  // without resetting the dialog query or selecting its text again.
+  activeFocus() {
+    switch (this.mode) {
+      case "picker": return this.input;
+      case "sessions": return this.sessionInput;
+      case "handoff": return this.handoffInput;
+      case "agents": return this.agentInput;
+      case "skill-detail": return this.detailFocus;
+      case "compaction-settings":
+        if (this.settingsTakesKeys()) return this.menuFocus;
+        return this.settingsDialogs.at(-1).input?.multiline ? this.settingsTextarea : this.settingsInput;
+      default: return this.menuFocus;
+    }
+  }
+
+  consumeTab(e, cx) {
+    if (e.key !== "tab" || e.modifiers.platform || e.modifiers.control || e.modifiers.alt) return false;
+    cx.stop_propagation();
+    this.stepTab(e.modifiers.shift ? -1 : 1, cx);
+    return true;
+  }
+
   stepTab(delta, cx) {
     const now = Date.now();
-    if (now - this.lastTabAt < 50) return;
+    if (delta === this.lastTabDelta && now - this.lastTabAt < 50) return;
+    this.lastTabDelta = delta;
     this.lastTabAt = now;
-    if (this.mode === "picker") {
-      this.cycleCategory(delta, cx);
-      this.input.focus();
-      return;
+    switch (this.mode) {
+      case "menu": this.moveMenu(delta, cx); break;
+      case "models": this.cycleModelThinking(delta, cx); break;
+      case "agents": this.moveAgent(delta, cx); break;
+      case "picker": this.cycleCategory(delta, cx); break;
+      case "sessions":
+        if (delta < 0) this.cycleSessionPreset(cx);
+        else this.toggleSessionFiltersMode(cx);
+        break;
+      case "handoff": this.cycleHandoffTarget(delta, cx); break;
+      case "compaction-settings":
+        if (this.settingsDialogs.length) this.moveSettings(delta, cx);
+        else this.showSettingsTab(this.settingsTab === "handoff" ? "compaction" : "handoff", cx);
+        break;
     }
-    if (this.mode === "sessions") {
-      if (delta < 0) {
-        this.cycleSessionPreset(cx);
-      } else {
-        this.toggleSessionFiltersMode(cx);
-      }
-      this.sessionInput.focus();
-      return;
-    }
-    if (this.mode === "handoff") {
-      this.cycleHandoffTarget(delta, cx);
-      this.handoffInput.focus();
-    }
+    this.activeFocus().focus();
   }
 
   // ---- Tag agent ----
@@ -1283,6 +1311,7 @@ export default class Pilot extends View {
 
   // Keys without an action in PILOT_AGENT_KEYS. Plain Enter arrives as the input's submit event.
   handleAgentKey(e, cx) {
+    if (this.consumeTab(e, cx)) return;
     if (e.key === "down" || e.key === "up") {
       cx.stop_propagation();
       this.moveAgent(e.key === "down" ? 1 : -1, cx);
@@ -1540,7 +1569,14 @@ export default class Pilot extends View {
     notify({ title: "Model", body: summary, level: "success" });
   }
 
+  cycleModelThinking(delta, cx) {
+    const levels = this.modelRoster?.levels ?? [];
+    const next = cycleThinking(levels, this.modelEntryThinking(this.modelIndex), delta);
+    if (next) this.setModelThinking(next, cx);
+  }
+
   handleModelKey(e, cx) {
+    if (this.consumeTab(e, cx)) return;
     const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
     const ch = (e.key_char || "").toLowerCase();
     if (e.key === "escape" || e.key === "backspace" || (e.modifiers.control && e.key === "h")) {
@@ -1569,12 +1605,9 @@ export default class Pilot extends View {
       this.moveModel(-1, cx);
       return;
     }
-    if (e.key === "left" || e.key === "right" || e.key === "tab") {
+    if (e.key === "left" || e.key === "right") {
       cx.stop_propagation();
-      const levels = this.modelRoster?.levels ?? [];
-      const delta = e.key === "left" || (e.key === "tab" && e.modifiers.shift) ? -1 : 1;
-      const next = cycleThinking(levels, this.modelEntryThinking(this.modelIndex), delta);
-      if (next) this.setModelThinking(next, cx);
+      this.cycleModelThinking(e.key === "left" ? -1 : 1, cx);
       return;
     }
     if (e.key === "enter") {
@@ -1716,13 +1749,13 @@ export default class Pilot extends View {
 
   // Put the keyboard on the innermost dialog, or on the settings list.
   focusSettings(cx) {
+    this.lastTabAt = 0;
     const dialog = this.settingsDialogs.at(-1);
-    if (this.settingsTakesKeys()) this.menuFocus.focus();
-    else if (dialog.input?.multiline) this.settingsTextarea.focus();
-    else {
-      this.settingsInput.set_value(dialog.query);
-      this.settingsInput.focus();
-      if (dialog.input) this.settingsInput.set_selected_range({ start: 0, end: dialog.query.length });
+    const target = this.activeFocus();
+    if (target === this.settingsInput) target.set_value(dialog.query);
+    target.focus();
+    if (target === this.settingsInput && dialog.input) {
+      target.set_selected_range({ start: 0, end: dialog.query.length });
     }
     cx.notify();
   }
@@ -1790,6 +1823,7 @@ export default class Pilot extends View {
   }
 
   handleSettingsKey(e, cx) {
+    if (this.consumeTab(e, cx)) return;
     const dialog = this.settingsDialogs.at(-1);
     const { control, platform, alt, shift } = e.modifiers;
     const plain = !control && !platform && !alt && !shift;
@@ -1803,7 +1837,7 @@ export default class Pilot extends View {
     } else if ((down || up) && !dialog?.input) {
       cx.stop_propagation();
       this.moveSettings(down ? 1 : -1, cx);
-    } else if (!dialog && ["left", "right", "tab"].includes(e.key)) {
+    } else if (!dialog && ["left", "right"].includes(e.key)) {
       cx.stop_propagation();
       this.showSettingsTab(this.settingsTab === "handoff" ? "compaction" : "handoff", cx);
     } else if (takesKeys && (e.key === "enter" || e.key === "space")) {
@@ -1878,11 +1912,7 @@ export default class Pilot extends View {
       this.goBack(cx);
       return;
     }
-    if (e.key === "tab") {
-      cx.stop_propagation();
-      this.stepTab(e.modifiers.shift ? -1 : 1, cx);
-      return;
-    }
+    if (this.consumeTab(e, cx)) return;
     if (e.key === "enter" && e.modifiers.shift) {
       cx.stop_propagation();
       this.launchHandoff(this.handoffPlacement === "split" ? "tab" : "split", cx);
@@ -2178,6 +2208,7 @@ export default class Pilot extends View {
   }
 
   handleSkillDetailKey(e, cx) {
+    if (this.consumeTab(e, cx)) return;
     const skill = this.detailSkill;
     if (!skill) return;
     const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
@@ -2234,6 +2265,7 @@ export default class Pilot extends View {
   }
 
   handleMenuKey(e, cx) {
+    if (this.consumeTab(e, cx)) return;
     const rows = this.currentMenuRows();
     const plain = !e.modifiers.control && !e.modifiers.platform && !e.modifiers.alt && !e.modifiers.shift;
     // Shift+letter picks a row's alternate placement (e.g. `⇧O` = Handoff in a new tab).
@@ -2300,11 +2332,7 @@ export default class Pilot extends View {
       this.moveSkill(-1, cx);
       return;
     }
-    if (e.key === "tab") {
-      cx.stop_propagation();
-      this.stepTab(e.modifiers.shift ? -1 : 1, cx);
-      return;
-    }
+    if (this.consumeTab(e, cx)) return;
     if (e.key === "enter" && e.modifiers.shift) {
       cx.stop_propagation();
       this.pickCurrentSkill("insert", cx);
@@ -2648,11 +2676,7 @@ export default class Pilot extends View {
       this.moveSession(-1, cx);
       return;
     }
-    if (e.key === "tab") {
-      cx.stop_propagation();
-      this.stepTab(e.modifiers.shift ? -1 : 1, cx);
-      return;
-    }
+    if (this.consumeTab(e, cx)) return;
     if (e.key === "enter" && (e.modifiers.shift || e.modifiers.platform)) {
       cx.stop_propagation();
       this.resumeCurrentSession("split", cx);
@@ -3894,14 +3918,6 @@ export default class Pilot extends View {
       .flex_1()
       .min_h(0)
       .key_context("PilotSearch")
-      .on_action("pilot_tab_next", (_e, cx) => {
-        cx.stop_propagation();
-        this.stepTab(1, cx);
-      })
-      .on_action("pilot_tab_prev", (_e, cx) => {
-        cx.stop_propagation();
-        this.stepTab(-1, cx);
-      })
       .on_action("pilot_skill_edit", (_e, cx) => {
         cx.stop_propagation();
         this.editCurrentSkill(cx);
@@ -4962,14 +4978,6 @@ export default class Pilot extends View {
       .flex_1()
       .min_h(0)
       .key_context("PilotSearch")
-      .on_action("pilot_tab_next", (_e, cx) => {
-        cx.stop_propagation();
-        this.stepTab(1, cx);
-      })
-      .on_action("pilot_tab_prev", (_e, cx) => {
-        cx.stop_propagation();
-        this.stepTab(-1, cx);
-      })
       .on_action("pilot_sort_next", (_e, cx) => {
         cx.stop_propagation();
         this.toggleSessionSort(cx);
@@ -5027,14 +5035,6 @@ export default class Pilot extends View {
       .flex_1()
       .min_h(0)
       .key_context("PilotSearch")
-      .on_action("pilot_tab_next", (_e, cx) => {
-        cx.stop_propagation();
-        this.stepTab(1, cx);
-      })
-      .on_action("pilot_tab_prev", (_e, cx) => {
-        cx.stop_propagation();
-        this.stepTab(-1, cx);
-      })
       .on_action("pilot_back", (_e, cx) => {
         cx.stop_propagation();
         this.goBack(cx);
@@ -5419,6 +5419,18 @@ export default class Pilot extends View {
 
     return v_flex()
       .id("pilot-root")
+      .on_mouse_down("left", (_e, cx) => {
+        this.activeFocus().focus();
+        cx.stop_propagation();
+      })
+      .on_action("pilot_tab_next", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(1, cx);
+      })
+      .on_action("pilot_tab_prev", (_e, cx) => {
+        cx.stop_propagation();
+        this.stepTab(-1, cx);
+      })
       .size_full()
       .min_h(0)
       .rounded(16)
@@ -5429,7 +5441,7 @@ export default class Pilot extends View {
       .text_size(13)
       .line_height("18px")
       .when(isMenu || isModels || (isSettings && this.settingsTakesKeys()), (el) =>
-        el.track_focus(this.menuFocus).on_key_down((e, cx) => onListKey.call(this, e, cx)),
+        el.track_focus(this.menuFocus).key_context("PilotList").on_key_down((e, cx) => onListKey.call(this, e, cx)),
       )
       .child(this.renderHeader(t))
       .child(

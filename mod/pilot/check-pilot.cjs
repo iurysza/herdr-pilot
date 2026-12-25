@@ -91,7 +91,7 @@ async function loadPilotView() {
   try {
     const { default: Pilot } = await import("./main.js");
     const view = new Pilot();
-    view.init({}, { focus_handle: () => ({ focus() {} }), bind_keys() {}, notify() {} });
+    view.init({}, { focus_handle: () => ({ focus() {} }), bind_keys(keys) { view.bindings = keys; }, notify() {} });
     return view;
   } finally {
     hooks.deregister();
@@ -1365,6 +1365,62 @@ async function main() {
   });
 
   const view = await loadPilotView();
+  test("Pilot captures both Tab actions and raw list keys in both directions", () => {
+    const popup = Object.create(view);
+    const root = popup.render();
+    const handler = (method, key) => root.calls.find(([m, k]) => m === method && k === key)?.[2];
+    let stops = 0;
+    const cx = { spawn() {}, notify() {}, stop_propagation() { stops++; } };
+    const start = popup.menuIndex;
+    for (const context of ["PilotList", "PilotDetail", "PilotSearch > Input", "PilotSettings > Input", "PilotSettings > Textarea", "PilotAgents > Input"]) {
+      for (const keystroke of ["tab", "shift-tab"]) {
+        const binding = view.bindings.find(b => b.context === context && b.keystroke === keystroke);
+        assert.equal(binding.action, keystroke === "tab" ? "pilot_tab_next" : "pilot_tab_prev");
+      }
+    }
+    for (const shift of [false, true]) {
+      handler("on_action", shift ? "pilot_tab_prev" : "pilot_tab_next")({}, cx);
+      if (!shift) assert.notEqual(popup.menuIndex, start);
+    }
+    assert.equal(popup.menuIndex, start);
+    for (const shift of [false, true]) {
+      popup.handleMenuKey({ key: "tab", modifiers: { shift } }, cx);
+      if (!shift) assert.notEqual(popup.menuIndex, start);
+    }
+    assert.equal(popup.menuIndex, start);
+    assert.equal(stops, 4);
+  });
+
+  test("Popup presses and Tab retain the currently mounted focus target across transitions", () => {
+    const popup = Object.create(view);
+    const press = popup.render().calls.find(([m]) => m === "on_mouse_down")[2];
+    let focused;
+    let stops = 0;
+    const cx = { spawn() {}, notify() {}, stop_propagation() { stops++; } };
+    for (const [mode, field, dialog] of [
+      ["menu", "menuFocus"], ["models", "menuFocus"], ["skill-detail", "detailFocus"],
+      ["picker", "input"], ["sessions", "sessionInput"], ["handoff", "handoffInput"], ["agents", "agentInput"],
+      ["compaction-settings", "menuFocus", { picker: { menu: true, options: [] } }],
+      ["compaction-settings", "settingsInput", { picker: { options: [] } }],
+      ["compaction-settings", "settingsInput", { input: {} }],
+      ["compaction-settings", "settingsTextarea", { input: { multiline: true } }],
+    ]) {
+      popup.mode = mode;
+      popup.settingsDialogs = dialog ? [{ ...dialog, query: "", index: 0 }] : [];
+      popup[field] = { focus() { focused = this; } };
+      focused = null;
+      press({}, cx);
+      assert.equal(focused, popup[field], mode);
+      for (const delta of [1, -1]) {
+        focused = null;
+        popup.lastTabAt = 0;
+        popup.stepTab(delta, cx);
+        assert.equal(focused, popup[field], mode);
+      }
+    }
+    assert.equal(stops, 11);
+  });
+
   test("Chats bodies keep a fixed non-collapsing height inside the popup budget", () => {
     const overlay = JSON.parse(readFileSync(join(__dirname, "mod.json"), "utf8")).overlay;
     const childrenOf = (el) => el.calls.filter(([m]) => m === "child").map(([, c]) => c);
@@ -1589,6 +1645,10 @@ async function main() {
     view.settingsIndex.compaction = model.settingsRows("compaction", data).findIndex((r) => r.id === "prompt");
     press("enter");
     assert.equal(view.settingsDialogs.at(-1).index, 1, "opens on the active preset");
+    view.stepTab(1, cx);
+    assert.equal(view.settingsDialogs.at(-1).index, 2);
+    view.stepTab(-1, cx);
+    assert.equal(view.settingsDialogs.at(-1).index, 1);
     press("j");
     press("enter");
     press("k");
@@ -1602,6 +1662,11 @@ async function main() {
     press("up");
     press("enter");
     assert.equal(view.settingsDialogs.at(-1).input.value, presets[0].prompt);
+    assert.equal(view.activeFocus(), view.settingsTextarea);
+    view.stepTab(1, cx);
+    view.stepTab(-1, cx);
+    assert.equal(view.settingsDialogs.length, 2);
+    assert.equal(view.activeFocus(), view.settingsTextarea);
     press("escape");
     assert.equal(view.settingsDialogs.length, 1, "Back returns to the picker");
     press("escape");
