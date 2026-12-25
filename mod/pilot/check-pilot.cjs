@@ -1478,8 +1478,9 @@ async function main() {
       assert.deepEqual(Object.keys(preset), ["id", "label", "description", "prompt"]);
       assert.ok(preset.label && preset.description);
       assert.deepEqual([...preset.prompt.matchAll(/^## (.+)$/gm)].map((m) => m[1]), sections[preset.id], preset.id);
-      assert.match(preset.prompt, /<previous-summary>/, `${preset.id} says how to merge an earlier summary`);
     }
+    // Pi adds its own carry-over rule to every prompt; this preset must also merge in place.
+    assert.match(presets[0].prompt, /<previous-summary>/);
   });
 
   test("promptPreset layers with prompt and promptFile as one setting", () => withPiHome(({ agent, env, put, load }) => {
