@@ -129,8 +129,12 @@ Run the pure Node unit suite and validate the mod with Herdr App:
 
 ```sh
 node mod/pilot/check-pilot.cjs
+node mod/pilot/check-scale.cjs
+scripts/vendor-ui.sh --check
 herdr-app check ~/.config/herdr-app/mods/pilot
 ```
+
+Text sizes, corners and the small repeated pieces come from Herdr Inbox, copied into `mod/pilot/shared/`. Do not edit the copies: change them in Herdr Inbox, commit, then run `scripts/vendor-ui.sh <inbox ref>`. `check-scale.cjs` fails a literal text size or corner off that scale.
 
 ## Licence
 

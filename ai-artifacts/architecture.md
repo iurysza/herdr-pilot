@@ -112,6 +112,8 @@ Pilot does not call a harness skill API. It reads skill files and local transcri
 
 ```sh
 node mod/pilot/check-pilot.cjs
+node mod/pilot/check-scale.cjs
+scripts/vendor-ui.sh --check
 herdr-app check ~/.config/herdr-app/mods/pilot
 ./bin/pilot-sessions stats
 ```

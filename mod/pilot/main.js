@@ -77,10 +77,14 @@ import {
   splitHighlightSegments,
   splitMarkdownBlocks,
 } from "./model.js";
+import { alpha } from "./shared/color.js";
+import { TEXT, RADIUS, ROW, BADGE } from "./shared/tokens.js";
+import { badge, blank, dot, field, sectionLabel, segmented } from "./shared/parts.js";
+import { button } from "./shared/button.js";
 
 const MOD = "mods/pilot";
 const SKILL_STATS_DOCS_URL = "https://github.com/iurysza/herdr-pilot/blob/main/ai-artifacts/architecture.md#skills-and-usage-stats";
-const SKILL_ROW_H = 34;
+const SKILL_ROW_H = ROW.lg + 2;
 const SKILL_LIST_H = 376;
 const SESSION_BODY_H = 384;
 const AGENT_ROW_H = 46;
@@ -178,14 +182,6 @@ function renderHarnessMark(program, agentId, size, color) {
 const monoFont = () => settings()?.font_family ?? "JetBrains Mono";
 const mono = (el) => el.font_family(monoFont());
 
-function alpha(color, share) {
-  const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(color ?? "");
-  if (!m) return color;
-  const hex = m[1].length === 3 ? [...m[1]].map((c) => c + c).join("") : m[1];
-  const own = hex.length === 8 ? parseInt(hex.slice(6), 16) : 255;
-  return `#${hex.slice(0, 6)}${Math.round((own * parseInt(share, 16)) / 255).toString(16).padStart(2, "0")}`;
-}
-
 function renderEdgeFade(bgColor, side) {
   // GPUI's `.bg()` accepts hex Color strings (not Background objects).
   // Use flex_1() stops inside a fixed w(28) box so fractional zoom never leaves a subpixel gap on the right edge.
@@ -213,12 +209,38 @@ const keycap = (t, label, active = false) =>
     .flex_none()
     .items_center()
     .justify_center()
-    .rounded(4)
+    .rounded(RADIUS.sm)
     .bg(active ? alpha(t.accent, "26") : alpha(t.foreground, "12"))
-    .text_size(11)
+    .text_size(TEXT.label)
     .font_semibold()
     .text_color(active ? t.accent : alpha(t.foreground, "c8"))
     .child(label);
+
+// A button whose click stops here, so the row or popup under it does not take it too.
+const action = (t, id, options, act) =>
+  button(t, id, { variant: "outline", ...options })
+    .cursor_pointer()
+    .on_click((_e, cx) => {
+      cx.stop_propagation();
+      act(cx);
+    });
+
+// A chip that filters: neutral until `active`, then `on` (its fill and text colour).
+const filterChip = (t, id, active, on = { bg: alpha(t.accent, "22"), text: t.accent }) =>
+  h_flex()
+    .id(id)
+    .h(BADGE.md.h)
+    .px(BADGE.md.px)
+    .gap(4)
+    .flex_none()
+    .items_center()
+    .whitespace_nowrap()
+    .rounded(RADIUS.sm)
+    .cursor_pointer()
+    .text_size(BADGE.md.text)
+    .font_medium()
+    .when(active, (el) => el.bg(on.bg).text_color(on.text))
+    .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)));
 
 // Handle a press of any button on `el` and keep it from the handlers further out.
 const onAnyPress = (el, handler = () => {}) =>
@@ -1354,7 +1376,7 @@ export default class Pilot extends View {
       .h(AGENT_ROW_H - 2)
       .px(10)
       .gap(10)
-      .rounded(6)
+      .rounded(RADIUS.md)
       .items_center()
       .cursor_pointer()
       .when(active, (el) => el.bg(t.selected))
@@ -1368,7 +1390,7 @@ export default class Pilot extends View {
         this.agentIndex = index;
         this.tagCurrentAgent(cx);
       })
-      .child(div().size(7).flex_none().rounded_full().bg(t[entry.status] ?? t.dim))
+      .child(dot(t[entry.status] ?? t.dim))
       .child(renderHarnessMark(entry.program, entry.agentId, 16, active ? t.foreground : t.muted))
       .child(
         v_flex()
@@ -1379,24 +1401,13 @@ export default class Pilot extends View {
               .gap(7)
               .min_w(0)
               .items_center()
-              .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(entry.name))
-              .child(mono(div().flex_none().text_size(10.5).text_color(t.dim).child(entry.address)))
+              .child(div().min_w(0).truncate().text_size(TEXT.title).font_semibold().text_color(t.foreground).child(entry.name))
+              .child(mono(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(entry.address)))
               .children(
-                badges.map((label) =>
-                  div()
-                    .px(5)
-                    .flex_none()
-                    .rounded(4)
-                    .bg(alpha(label === "current" ? t.accent : t.foreground, label === "current" ? "20" : "0c"))
-                    .text_size(9.5)
-                    .line_height("15px")
-                    .font_medium()
-                    .text_color(label === "current" ? t.accent : t.muted)
-                    .child(label),
-                ),
+                badges.map((label) => badge(t, undefined, label, label === "current" ? { color: t.accent, strong: true } : { ink: t.muted, strong: true })),
               ),
           )
-          .child(div().min_w(0).truncate().text_size(11).line_height("16px").text_color(t.dim).child(detail)),
+          .child(div().min_w(0).truncate().text_size(TEXT.label).line_height("16px").text_color(t.dim).child(detail)),
       );
   }
 
@@ -1443,11 +1454,11 @@ export default class Pilot extends View {
           .border_b(1)
           .border_color(alpha(t.foreground, "10"))
           .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
-          .child(Input.new(this.agentInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(Input.new(this.agentInput).flex_1().h_full().text_size(TEXT.title).text_color(t.foreground))
           .child(
             div()
               .flex_none()
-              .text_size(11)
+              .text_size(TEXT.label)
               .text_color(t.dim)
               .child(this.agentQuery.trim() ? `${list.length} of ${this.agentEntries.length}` : `${list.length} open`),
           ),
@@ -1472,14 +1483,9 @@ export default class Pilot extends View {
                 }
               })
               .children(list.slice(first, end).map((entry, i) => this.renderAgentRow(t, entry, first + i, (first + i) * AGENT_ROW_H - top)))
-          : v_flex()
+          : blank(t, "agent-empty", { icon: `${MOD}/icons/search.svg`, hint: this.agentEntries.length ? "No matching agents" : "No open agents" })
               .h(AGENT_LIST_H)
-              .flex_none()
-              .items_center()
-              .justify_center()
-              .text_size(12)
-              .text_color(t.dim)
-              .child(this.agentEntries.length ? "No matching agents" : "No open agents"),
+              .flex_none(),
       );
   }
 
@@ -1625,8 +1631,7 @@ export default class Pilot extends View {
 
   renderModelsBody(t) {
     const roster = this.modelRoster;
-    const status = (text, tone = t.dim) =>
-      v_flex().flex_1().min_h(0).items_center().justify_center().text_size(12).text_color(tone).child(text);
+    const status = (hint, color = t.dim) => blank(t, "model-status", { icon: `${MOD}/icons/info.svg`, color, hint, inline: true });
     if (!roster) {
       if (this.modelError) return status(this.modelError, t.blocked ?? t.dim);
       return status(this.modelLoading ? "Loading models…" : "No models");
@@ -1644,14 +1649,7 @@ export default class Pilot extends View {
       .children(
         rows.map((row, ridx) => {
           if (row.isSection) {
-            return div()
-              .px(8)
-              .pt(ridx === 0 ? 2 : 7)
-              .pb(2)
-              .text_size(10)
-              .font_semibold()
-              .text_color(t.dim)
-              .child(row.title.toUpperCase());
+            return sectionLabel(t, row.title.toUpperCase()).px(8).pt(ridx === 0 ? 2 : 7).pb(2);
           }
           const { entry, index } = row;
           const active = index === this.modelIndex;
@@ -1659,10 +1657,10 @@ export default class Pilot extends View {
           const id = entry.native ? "" : entry.provider ? `${entry.provider}/${entry.model}` : entry.model;
           return h_flex()
             .id(`model-row-${index}`)
-            .h(31)
+            .h(ROW.lg)
             .px(8)
             .gap(10)
-            .rounded(6)
+            .rounded(RADIUS.md)
             .items_center()
             .flex_none()
             .cursor_pointer()
@@ -1684,26 +1682,21 @@ export default class Pilot extends View {
                 .text_color(active ? t.foreground : alpha(t.foreground, "e6"))
                 .child(entry.label),
             )
-            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(id))
+            .child(div().flex_1().min_w(0).truncate().text_size(TEXT.body).text_color(t.dim).child(id))
             .when(Boolean(thinking) && levels.length > 0, (el) =>
               el.child(
-                div()
-                  .px(6)
-                  .py(1)
-                  .rounded(4)
-                  .flex_none()
-                  .text_size(10.5)
-                  .font_medium()
-                  .bg(active ? alpha(t.accent, "22") : alpha(t.foreground, "0a"))
-                  .text_color(active ? t.accent : t.muted)
-                  .child(active && levels.length > 1 ? `‹ ${thinking} ›` : thinking),
+                badge(t, undefined, active && levels.length > 1 ? `‹ ${thinking} ›` : thinking, {
+                  size: "md",
+                  strong: true,
+                  ...(active ? { color: t.accent } : { ink: t.muted }),
+                }),
               ),
             )
             .child(
               div()
                 .w(8)
                 .flex_none()
-                .text_size(10)
+                .text_size(TEXT.micro)
                 .text_color(t.accent)
                 .child(entry.current ? "●" : ""),
             );
@@ -2389,7 +2382,7 @@ export default class Pilot extends View {
   sessionRowHeight(row) {
     if (!row) return 46;
     if (row.kind === "header") return 26;
-    if (row.kind === "recent-search") return 32;
+    if (row.kind === "recent-search") return ROW.md + 2;
     if (row.kind === "message") return 70;
     return 50;
   }
@@ -2734,9 +2727,9 @@ export default class Pilot extends View {
                 .id("pilot-back")
                 .px(5)
                 .py(2)
-                .rounded(4)
+                .rounded(RADIUS.sm)
                 .cursor_pointer()
-                .text_size(12)
+                .text_size(TEXT.body)
                 .text_color(t.muted)
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click((_e, cx) => this.goBack(cx))
@@ -2745,7 +2738,7 @@ export default class Pilot extends View {
           )
           .child(
             div()
-              .text_size(13)
+              .text_size(TEXT.title)
               .font_semibold()
               .text_color(t.foreground)
               .truncate()
@@ -2758,24 +2751,14 @@ export default class Pilot extends View {
           .items_center()
           .flex_none()
           .when(Boolean(this.target.machine), (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(2)
-                .rounded(4)
-                .bg(alpha(t.accent, "18"))
-                .text_size(10)
-                .font_medium()
-                .text_color(t.accent)
-                .child(this.target.machine),
-            ),
+            el.child(badge(t, undefined, this.target.machine, { size: "md", color: t.accent, strong: true })),
           )
           .when(Boolean(folder), (el) =>
             el.child(
               h_flex()
                 .gap(4)
                 .items_center()
-                .text_size(11)
+                .text_size(TEXT.label)
                 .text_color(t.dim)
                 .child(svg(`${MOD}/icons/folder.svg`).size(12).flex_none().text_color(t.dim))
                 .child(div().max_w(160).truncate().child(folder)),
@@ -2787,7 +2770,7 @@ export default class Pilot extends View {
               .flex_none()
               .items_center()
               .justify_center()
-              .rounded(6)
+              .rounded(RADIUS.md)
               .bg(alpha(t.foreground, "0a"))
               .accessibility_label(agentMeta.label)
               .child(renderHarnessMark(this.target.program, this.target.agent, 15, t.muted)),
@@ -2810,23 +2793,16 @@ export default class Pilot extends View {
       .children(
         rows.map((row, idx) => {
           if (row.isSection) {
-            return div()
-              .px(8)
-              .pt(idx === 0 ? 2 : 7)
-              .pb(2)
-              .text_size(10)
-              .font_semibold()
-              .text_color(t.dim)
-              .child(row.title.toUpperCase());
+            return sectionLabel(t, row.title.toUpperCase()).px(8).pt(idx === 0 ? 2 : 7).pb(2);
           }
           const active = idx === lit;
           const hasSub = row.kind === "group" || row.kind === "picker" || row.kind === "sessions" || row.kind === "agents" || row.kind === "compaction-settings";
           return h_flex()
             .id(`menu-row-${this.groupStack.length}-${row.key}-${idx}`)
-            .h(31)
+            .h(ROW.lg)
             .px(8)
             .gap(10)
-            .rounded(6)
+            .rounded(RADIUS.md)
             .items_center()
             .flex_none()
             .when(!row.disabled, (el) => el.cursor_pointer())
@@ -2854,7 +2830,7 @@ export default class Pilot extends View {
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_size(12)
+                .text_size(TEXT.body)
                 .text_color(t.dim)
                 .child(row.description ?? ""),
             )
@@ -2874,7 +2850,7 @@ export default class Pilot extends View {
     const labels = cats.map((c) => shortCategory(c.label));
     const widths = cats.map((c, i) => {
       const measured = this.catWidths[c.id];
-      return measured > 0 ? measured : Math.ceil(20 + labels[i].length * 6.8 + String(c.count).length * 6.4);
+      return measured > 0 ? measured : Math.ceil(2 * BADGE.md.px + 4 + labels[i].length * 6.8 + String(c.count).length * 6.4);
     });
     const { positions, maxLeft, left: autoLeft } = layoutStrip(widths, activeIdx, this.catViewportW, 6);
     const left = this.catManualLeft !== null ? Math.max(0, Math.min(this.catManualLeft, maxLeft)) : autoLeft;
@@ -2891,8 +2867,8 @@ export default class Pilot extends View {
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(4)
-        .text_size(13)
+        .rounded(RADIUS.sm)
+        .text_size(TEXT.title)
         .text_color(enabled ? t.muted : alpha(t.dim, "40"))
         .when(enabled, (el) =>
           el
@@ -2943,28 +2919,10 @@ export default class Pilot extends View {
             cats.map((cat, i) => {
               const active = cat.id === this.categoryId;
               const pos = positions[i];
-              return h_flex()
-                .id(`cat-${cat.id}`)
+              return filterChip(t, `cat-${cat.id}`, active, { bg: t.solid, text: t.solid_foreground })
                 .absolute()
                 .left(Math.round(pos.x - left))
-                .top(5)
-                .h(22)
-                .px(8)
-                .gap(4)
-                .flex_none()
-                .items_center()
-                .whitespace_nowrap()
-                .rounded(999)
-                .cursor_pointer()
-                .text_size(11)
-                .font_medium()
-                .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-                .when(!active, (el) =>
-                  el
-                    .bg(alpha(t.foreground, "0a"))
-                    .text_color(t.muted)
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground)),
-                )
+                .top(6)
                 .on_size_change((size, cx) => {
                   const w = size.width / zoom;
                   if (w > 0 && Math.abs(w - (this.catWidths[cat.id] ?? 0)) > 0.5) {
@@ -2983,7 +2941,7 @@ export default class Pilot extends View {
                 .child(labels[i])
                 .child(
                   div()
-                    .text_size(10)
+                    .text_size(TEXT.micro)
                     .text_color(active ? alpha(t.solid_foreground, "b8") : t.dim)
                     .child(String(cat.count)),
                 );
@@ -2997,13 +2955,13 @@ export default class Pilot extends View {
 
   renderSkillList(t, list) {
     if (this.loadingSkills && !list.length) {
-      return v_flex().w(304).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("Scanning skills…");
+      return blank(t, "skill-empty", { icon: `${MOD}/icons/search.svg`, hint: "Scanning skills…" }).w(304).h(SKILL_LIST_H).flex_none();
     }
     if (this.skillError && !list.length) {
-      return v_flex().w(304).h(SKILL_LIST_H).flex_none().p(16).text_size(12).text_color(t.blocked).child(this.skillError);
+      return blank(t, "skill-error", { icon: `${MOD}/icons/info.svg`, color: t.blocked, title: this.skillError }).w(304).h(SKILL_LIST_H).flex_none();
     }
     if (!list.length) {
-      return v_flex().w(304).h(SKILL_LIST_H).flex_none().p(16).items_center().justify_center().text_color(t.dim).child("No matching skills");
+      return blank(t, "skill-empty", { icon: `${MOD}/icons/search.svg`, hint: "No matching skills" }).w(304).h(SKILL_LIST_H).flex_none();
     }
 
     const total = list.length;
@@ -3040,7 +2998,7 @@ export default class Pilot extends View {
           .h(SKILL_ROW_H - 2)
           .px(10)
           .gap(6)
-          .rounded(6)
+          .rounded(RADIUS.md)
           .items_center()
           .cursor_pointer()
           .when(active, (el) => el.bg(t.selected))
@@ -3064,45 +3022,23 @@ export default class Pilot extends View {
               .flex_1()
               .min_w(0)
               .truncate()
-              .text_size(12.5)
+              .text_size(TEXT.title)
               .when(active, (el) => el.font_medium().text_color(t.foreground))
               .when(!active, (el) => el.text_color(alpha(t.foreground, "d8")))
               .child(sk.name),
           )
           .when(sk.scope === "project", (el) =>
-            el.child(
-              div()
-                .px(5)
-                .py(1)
-                .flex_none()
-                .rounded(4)
-                .bg(alpha(t.accent, "20"))
-                .text_size(9.5)
-                .font_semibold()
-                .text_color(t.accent)
-                .child("local"),
-            ),
+            el.child(badge(t, undefined, "local", { color: t.accent, strong: true })),
           )
           .when(Boolean(sk.userOnly), (el) =>
-            el.child(
-              div()
-                .px(4)
-                .py(1)
-                .flex_none()
-                .rounded(4)
-                .bg(alpha(t.foreground, "0c"))
-                .text_size(9.5)
-                .font_medium()
-                .text_color(t.muted)
-                .child("user"),
-            ),
+            el.child(badge(t, undefined, "user", { ink: t.muted, strong: true })),
           )
           .when(Boolean(rowStat), (el) =>
             el.child(
               mono(
                 div()
                   .flex_none()
-                  .text_size(10.5)
+                  .text_size(TEXT.label)
                   .text_color(rowStatBright ? (active ? t.foreground : t.muted) : t.dim)
                   .child(rowStat),
               ),
@@ -3137,7 +3073,7 @@ export default class Pilot extends View {
       .gap(2)
       .child(
         div()
-          .text_size(10)
+          .text_size(TEXT.micro)
           .text_color(t.dim)
           .child(label),
       )
@@ -3149,7 +3085,7 @@ export default class Pilot extends View {
           .child(
             div()
               .flex_none()
-              .text_size(13)
+              .text_size(TEXT.title)
               .font_medium()
               .text_color(valueColor ?? t.foreground)
               .child(value),
@@ -3159,7 +3095,7 @@ export default class Pilot extends View {
               div()
                 .min_w(0)
                 .truncate()
-                .text_size(10.5)
+                .text_size(TEXT.label)
                 .text_color(t.dim)
                 .child(sub),
             ),
@@ -3199,18 +3135,7 @@ export default class Pilot extends View {
       .gap(6)
       .items_center()
       .min_w(0)
-      .child(
-        div()
-          .px(6)
-          .py(1)
-          .flex_none()
-          .rounded(4)
-          .bg(skill.userOnly ? alpha(t.accent, "1a") : alpha(t.foreground, "0c"))
-          .text_size(10)
-          .font_medium()
-          .text_color(skill.userOnly ? t.accent : t.muted)
-          .child(skill.userOnly ? "User only" : "Agent + user"),
-      )
+      .child(badge(t, undefined, skill.userOnly ? "User only" : "Agent + user", { size: "md", strong: true, ...(skill.userOnly ? { color: t.accent } : { ink: t.muted }) }))
       .when(detailed && usage.breakdown.length > 0, (el) =>
         el.child(
           h_flex()
@@ -3224,7 +3149,7 @@ export default class Pilot extends View {
                   .items_center()
                   .flex_none()
                   .child(renderHarnessMark(null, b.id, 11, t.muted))
-                  .child(mono(div().text_size(10.5).text_color(t.muted).child(`${b.count}×`))),
+                  .child(mono(div().text_size(TEXT.label).text_color(t.muted).child(`${b.count}×`))),
               ),
             ),
         ),
@@ -3233,7 +3158,7 @@ export default class Pilot extends View {
         div()
           .min_w(0)
           .truncate()
-          .text_size(11)
+          .text_size(TEXT.label)
           .text_color(usage.total > 0 ? t.muted : t.dim)
           .child(summary),
       );
@@ -3251,15 +3176,15 @@ export default class Pilot extends View {
       v_flex()
         .flex_none()
         .gap(4)
-        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(title))
-        .child(div().text_size(11.5).line_height("17px").text_color(t.muted).child(body))
+        .child(div().text_size(TEXT.body).font_semibold().text_color(t.foreground).child(title))
+        .child(div().text_size(TEXT.body).line_height("17px").text_color(t.muted).child(body))
         .when(Boolean(extra), (el) => el.child(extra));
 
     const pathGroup = (tag, list) =>
       h_flex()
         .gap(6)
         .items_start()
-        .child(div().w(44).flex_none().text_size(10).text_color(t.dim).child(tag))
+        .child(div().w(44).flex_none().text_size(TEXT.micro).text_color(t.dim).child(tag))
         .child(
           v_flex()
             .flex_1()
@@ -3267,7 +3192,7 @@ export default class Pilot extends View {
             .gap(2)
             .children(
               list.map((p) =>
-                mono(div().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(p)),
+                mono(div().min_w(0).truncate().text_size(TEXT.label).text_color(t.muted).child(p)),
               ),
             ),
         );
@@ -3291,30 +3216,14 @@ export default class Pilot extends View {
               .gap(6)
               .items_center()
               .child(svg(`${MOD}/icons/info.svg`).size(14).flex_none().text_color(t.accent))
-              .child(div().text_size(14).font_semibold().text_color(t.foreground).child("About skills & stats")),
+              .child(div().text_size(TEXT.menu).font_semibold().text_color(t.foreground).child("About skills & stats")),
           )
           .child(
-            div()
-              .id("skill-info-close")
-              .px(7)
-              .py(2)
-              .flex_none()
-              .rounded(5)
-              .bg(t.raised)
-              .border_1()
-              .border_color(t.input)
-              .cursor_pointer()
-              .text_size(10.5)
-              .font_medium()
-              .text_color(t.foreground)
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.showSkillInfo = false;
-                this.input.focus();
-                cx.notify();
-              })
-              .child("Done"),
+            action(t, "skill-info-close", { text: "Done" }, (cx) => {
+              this.showSkillInfo = false;
+              this.input.focus();
+              cx.notify();
+            }),
           ),
       )
       .child(
@@ -3334,7 +3243,7 @@ export default class Pilot extends View {
                 .mt(2)
                 .p(8)
                 .gap(5)
-                .rounded(7)
+                .rounded(RADIUS.lg)
                 .bg(alpha(t.foreground, "04"))
                 .border_1()
                 .border_color(alpha(t.foreground, "0c"))
@@ -3364,27 +3273,11 @@ export default class Pilot extends View {
           .pt(6)
           .border_t(1)
           .border_color(alpha(t.foreground, "0c"))
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child("~/.cache/pilot/sessions.sqlite")))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child("~/.cache/pilot/sessions.sqlite")))
           .child(
-            div()
-              .id("skill-info-docs-btn")
-              .px(8)
-              .py(3)
-              .flex_none()
-              .rounded(5)
-              .bg(t.raised)
-              .border_1()
-              .border_color(t.input)
-              .cursor_pointer()
-              .text_size(11)
-              .font_medium()
-              .text_color(t.foreground)
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                exec("open", [SKILL_STATS_DOCS_URL]);
-              })
-              .child("Read docs ↗"),
+            action(t, "skill-info-docs-btn", { text: "Read docs ↗" }, (cx) => {
+              exec("open", [SKILL_STATS_DOCS_URL]);
+            }),
           ),
       );
   }
@@ -3397,7 +3290,7 @@ export default class Pilot extends View {
         .p(16)
         .items_center()
         .justify_center()
-        .text_size(12)
+        .text_size(TEXT.body)
         .text_color(t.dim)
         .child("Select a skill to inspect");
     }
@@ -3441,31 +3334,20 @@ export default class Pilot extends View {
                 div()
                   .min_w(0)
                   .truncate()
-                  .text_size(15.5)
+                  .text_size(TEXT.head)
                   .font_semibold()
                   .text_color(t.foreground)
                   .child(skill.name),
               )
               .when(skill.scope === "project", (el) =>
-                el.child(
-                  div()
-                    .px(5)
-                    .py(1)
-                    .flex_none()
-                    .rounded(4)
-                    .bg(alpha(t.accent, "20"))
-                    .text_size(9.5)
-                    .font_semibold()
-                    .text_color(t.accent)
-                    .child("local"),
-                ),
+                el.child(badge(t, undefined, "local", { color: t.accent, strong: true })),
               ),
           )
           .when(Boolean(skill.categoryLabel), (el) =>
             el.child(
               div()
                 .flex_none()
-                .text_size(10.5)
+                .text_size(TEXT.label)
                 .text_color(t.dim)
                 .child(skill.categoryLabel),
             ),
@@ -3483,7 +3365,7 @@ export default class Pilot extends View {
             el.child(
               div()
                 .flex_none()
-                .text_size(12.5)
+                .text_size(TEXT.body)
                 .line_height("18px")
                 .text_color(t.muted)
                 .child(skill.description),
@@ -3494,7 +3376,7 @@ export default class Pilot extends View {
               .flex_none()
               .p(12)
               .gap(10)
-              .rounded(10)
+              .rounded(RADIUS.lg)
               .bg(alpha(t.foreground, "04"))
               .border_1()
               .border_color(alpha(t.foreground, "0e"))
@@ -3506,21 +3388,10 @@ export default class Pilot extends View {
                       .flex_1()
                       .min_w(0)
                       .gap(3)
-                      .child(div().text_size(10).text_color(t.dim).child("Invocation"))
+                      .child(div().text_size(TEXT.micro).text_color(t.dim).child("Invocation"))
                       .child(
                         h_flex()
-                          .child(
-                            div()
-                              .px(6)
-                              .py(1)
-                              .flex_none()
-                              .rounded(4)
-                              .bg(skill.userOnly ? alpha(t.accent, "1c") : alpha(t.foreground, "0c"))
-                              .text_size(10.5)
-                              .font_medium()
-                              .text_color(skill.userOnly ? t.accent : t.foreground)
-                              .child(skill.userOnly ? "User only" : "Agent + user"),
-                          ),
+                          .child(badge(t, undefined, skill.userOnly ? "User only" : "Agent + user", { size: "md", strong: true, ...(skill.userOnly ? { color: t.accent } : { ink: t.muted }) })),
                       ),
                   )
                   .child(
@@ -3593,14 +3464,14 @@ export default class Pilot extends View {
                             .child(renderHarnessMark(null, b.id, 12, b.id === this.target.agent ? t.foreground : t.muted))
                             .child(
                               div()
-                                .text_size(11)
+                                .text_size(TEXT.label)
                                 .text_color(b.id === this.target.agent ? t.foreground : t.muted)
                                 .child(`${b.label}`),
                             )
                             .child(
                               mono(
                                 div()
-                                  .text_size(10.5)
+                                  .text_size(TEXT.label)
                                   .text_color(t.dim)
                                   .child(`${b.count}×`),
                               ),
@@ -3620,72 +3491,26 @@ export default class Pilot extends View {
           .pt(6)
           .border_t(1)
           .border_color(alpha(t.foreground, "0c"))
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath)))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(shortPath)))
           .child(
             h_flex()
               .gap(6)
               .flex_none()
               .items_center()
               .child(
-                div()
-                  .id("read-skill-btn")
-                  .px(8)
-                  .py(3)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.solid)
-                  .cursor_pointer()
-                  .text_size(11)
-                  .font_medium()
-                  .text_color(t.solid_foreground)
-                  .hover((s) => s.opacity(0.88))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.enterSkillDetail(skill, cx);
-                  })
-                  .child("Read"),
+                action(t, "read-skill-btn", { variant: "primary", text: "Read" }, (cx) => {
+                  this.enterSkillDetail(skill, cx);
+                }),
               )
               .child(
-                div()
-                  .id("edit-skill-btn")
-                  .px(7)
-                  .py(3)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(t.input)
-                  .cursor_pointer()
-                  .text_size(11)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.openInEditor(skill);
-                  })
-                  .child("Edit"),
+                action(t, "edit-skill-btn", { text: "Edit" }, (cx) => {
+                  this.openInEditor(skill);
+                }),
               )
               .child(
-                div()
-                  .id("open-skill-btn")
-                  .px(7)
-                  .py(3)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(t.input)
-                  .cursor_pointer()
-                  .text_size(11)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.openInFiles(skill.path);
-                  })
-                  .child("Open"),
+                action(t, "open-skill-btn", { text: "Open" }, (cx) => {
+                  this.openInFiles(skill.path);
+                }),
               ),
           ),
       );
@@ -3735,24 +3560,13 @@ export default class Pilot extends View {
                     div()
                       .min_w(0)
                       .truncate()
-                      .text_size(15.5)
+                      .text_size(TEXT.head)
                       .font_semibold()
                       .text_color(t.foreground)
                       .child(skill.name),
                   )
                   .when(skill.scope === "project", (el) =>
-                    el.child(
-                      div()
-                        .px(5)
-                        .py(1)
-                        .flex_none()
-                        .rounded(4)
-                        .bg(alpha(t.accent, "20"))
-                        .text_size(9.5)
-                        .font_semibold()
-                        .text_color(t.accent)
-                        .child("local"),
-                    ),
+                    el.child(badge(t, undefined, "local", { color: t.accent, strong: true })),
                   ),
               )
               .child(this.renderSkillMetaRow(t, skill, true)),
@@ -3763,86 +3577,24 @@ export default class Pilot extends View {
               .flex_none()
               .items_center()
               .child(
-                div()
-                  .id("detail-insert-btn")
-                  .px(9)
-                  .py(4)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.solid)
-                  .cursor_pointer()
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(t.solid_foreground)
-                  .hover((s) => s.opacity(0.88))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.insertSkill(skill, cx);
-                  })
-                  .child("Insert"),
+                action(t, "detail-insert-btn", { variant: "primary", text: "Insert" }, (cx) => {
+                  this.insertSkill(skill, cx);
+                }),
               )
               .child(
-                div()
-                  .id("detail-send-btn")
-                  .px(8)
-                  .py(4)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(t.input)
-                  .cursor_pointer()
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.sendSkill(skill);
-                  })
-                  .child("Send"),
+                action(t, "detail-send-btn", { text: "Send" }, (cx) => {
+                  this.sendSkill(skill);
+                }),
               )
               .child(
-                div()
-                  .id("detail-edit-btn")
-                  .px(8)
-                  .py(4)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(t.input)
-                  .cursor_pointer()
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.openInEditor(skill);
-                  })
-                  .child("Edit"),
+                action(t, "detail-edit-btn", { text: "Edit" }, (cx) => {
+                  this.openInEditor(skill);
+                }),
               )
               .child(
-                div()
-                  .id("detail-open-btn")
-                  .px(8)
-                  .py(4)
-                  .flex_none()
-                  .rounded(5)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(t.input)
-                  .cursor_pointer()
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.openInFiles(skill.path);
-                  })
-                  .child("Open"),
+                action(t, "detail-open-btn", { text: "Open" }, (cx) => {
+                  this.openInFiles(skill.path);
+                }),
               ),
           ),
       )
@@ -3870,7 +3622,7 @@ export default class Pilot extends View {
                 .child(
                   div()
                     .w_full()
-                    .text_size(13)
+                    .text_size(TEXT.title)
                     .line_height("20px")
                     .text_color(t.muted)
                     .child(skill.description),
@@ -3878,10 +3630,10 @@ export default class Pilot extends View {
             ),
           )
           .when(this.detailLoading && !blocks.length, (el) =>
-            el.child(div().flex_none().text_size(12.5).text_color(t.dim).child("Loading skill…")),
+            el.child(div().flex_none().text_size(TEXT.body).text_color(t.dim).child("Loading skill…")),
           )
           .when(!this.detailLoading && !blocks.length, (el) =>
-            el.child(div().flex_none().text_size(12.5).text_color(t.dim).child("No content in SKILL.md.")),
+            el.child(div().flex_none().text_size(TEXT.body).text_color(t.dim).child("No content in SKILL.md.")),
           )
           .when(blocks.length > 0, (el) =>
             el.children(
@@ -3897,7 +3649,7 @@ export default class Pilot extends View {
                       .selectable(true)
                       .scrollable(false)
                       .raw_html(false)
-                      .text_size(13),
+                      .text_size(TEXT.title),
                   ),
               ),
             ),
@@ -3910,7 +3662,7 @@ export default class Pilot extends View {
           .py(6)
           .border_t(1)
           .border_color(alpha(t.foreground, "0c"))
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(shortPath))),
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(shortPath))),
       );
   }
 
@@ -3952,103 +3704,43 @@ export default class Pilot extends View {
           .border_b(1)
           .border_color(alpha(t.foreground, "10"))
           .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
-          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(Input.new(this.input).flex_1().h_full().text_size(TEXT.title).text_color(t.foreground))
           .child(
-            h_flex()
-              .id("skill-sort-pill")
-              .h(22)
+            filterChip(t, "skill-sort-pill", false)
               .w(104)
-              .px(8)
-              .gap(4)
-              .flex_none()
-              .items_center()
               .justify_center()
-              .rounded(5)
-              .bg(alpha(t.foreground, "0a"))
-              .border_1()
-              .border_color(alpha(t.foreground, "12"))
-              .cursor_pointer()
-              .text_size(10.5)
-              .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => {
                 cx.stop_propagation();
                 this.cycleSkillSort(cx);
                 this.input.focus();
               })
               .child(div().flex_none().text_color(t.dim).child("Sort:"))
-              .child(div().flex_none().font_medium().text_color(t.foreground).child(activeSort.label)),
+              .child(div().flex_none().text_color(t.foreground).child(activeSort.label)),
           )
           .child(
-            h_flex()
-              .id("skill-user-only-pill")
-              .h(22)
-              .px(8)
-              .gap(5)
-              .flex_none()
-              .items_center()
-              .rounded(5)
-              .border_1()
-              .cursor_pointer()
-              .text_size(10.5)
-              .font_medium()
-              .when(this.skillUserOnly, (el) =>
-                el
-                  .bg(alpha(t.accent, "22"))
-                  .border_color(alpha(t.accent, "55"))
-                  .text_color(t.accent),
-              )
-              .when(!this.skillUserOnly, (el) =>
-                el
-                  .bg(alpha(t.foreground, "0a"))
-                  .border_color(alpha(t.foreground, "12"))
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground)),
-              )
+            filterChip(t, "skill-user-only-pill", this.skillUserOnly)
               .on_click((_e, cx) => {
                 cx.stop_propagation();
                 this.toggleSkillUserOnly(cx);
                 this.input.focus();
               })
-              .child(
-                div()
-                  .size(6)
-                  .flex_none()
-                  .rounded_full()
-                  .bg(this.skillUserOnly ? t.accent : alpha(t.dim, "80")),
-              )
+              .child(dot(this.skillUserOnly ? t.accent : alpha(t.dim, "80")))
               .child("User only"),
           )
           .child(
-            h_flex()
-              .id("skill-info-btn")
-              .size(22)
-              .flex_none()
-              .items_center()
-              .justify_center()
-              .rounded(5)
-              .border_1()
-              .cursor_pointer()
-              .accessibility_label("How skills and stats are collected")
-              .when(this.showSkillInfo, (el) =>
-                el
-                  .bg(alpha(t.accent, "22"))
-                  .border_color(alpha(t.accent, "55"))
-                  .text_color(t.accent),
-              )
-              .when(!this.showSkillInfo, (el) =>
-                el
-                  .bg(alpha(t.foreground, "0a"))
-                  .border_color(alpha(t.foreground, "12"))
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground)),
-              )
-              .on_click((_e, cx) => {
+            button(t, "skill-info-btn", {
+              size: "micro",
+              icon: `${MOD}/icons/info.svg`,
+              label: "How skills and stats are collected",
+              color: this.showSkillInfo ? t.accent : undefined,
+              on: this.showSkillInfo,
+              act: (cx) => {
                 cx.stop_propagation();
                 this.showSkillInfo = !this.showSkillInfo;
                 this.input.focus();
                 cx.notify();
-              })
-              .child(svg(`${MOD}/icons/info.svg`).size(12.5).flex_none()),
+              },
+            }),
           ),
       )
       .when(Boolean(catBar), (el) => el.child(catBar))
@@ -4063,7 +3755,7 @@ export default class Pilot extends View {
       );
   }
 
-  renderInlineHighlights(t, text, { size = 12.5, lineHeight = "18px", color = null, weight = "normal", wrap = false } = {}) {
+  renderInlineHighlights(t, text, { size = TEXT.body, lineHeight = "18px", color = null, weight = "normal", wrap = false } = {}) {
     const segs = splitHighlightSegments(text || "");
     const baseColor = color ?? alpha(t.foreground, "e0");
     return h_flex()
@@ -4078,7 +3770,7 @@ export default class Pilot extends View {
           seg.hit
             ? div()
                 .px(3)
-                .rounded(3)
+                .rounded(RADIUS.sm)
                 .bg(alpha(t.accent, "26"))
                 .font_semibold()
                 .text_color(t.accent)
@@ -4094,7 +3786,7 @@ export default class Pilot extends View {
 
   renderHighlightedExcerpt(t, snippet) {
     return this.renderInlineHighlights(t, snippet, {
-      size: 12,
+      size: TEXT.body,
       lineHeight: "17px",
       color: alpha(t.foreground, "cc"),
       wrap: true,
@@ -4103,43 +3795,22 @@ export default class Pilot extends View {
 
   renderSortToggle(t) {
     const dimmed = this.sessionQuery.trim().length < 2;
-    const items = [
-      { id: "best", label: "Best match" },
-      { id: "newest", label: "Newest" },
-    ];
-    return h_flex()
-      .p(2)
-      .gap(2)
-      .flex_none()
-      .items_center()
-      .rounded(7)
-      .bg(alpha(t.foreground, "0a"))
-      .when(dimmed, (el) => el.opacity(0.55))
-      .children(
-        items.map((opt) => {
-          const active = this.sessionSort === opt.id;
-          return div()
-            .id(`sess-sort-${opt.id}`)
-            .px(8)
-            .py(3)
-            .rounded(5)
-            .cursor_pointer()
-            .text_size(11)
-            .font_medium()
-            .when(active, (el) => el.bg(t.raised).text_color(t.foreground))
-            .when(!active, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-            .on_click((_e, cx) => {
-              cx.stop_propagation();
-              if (this.sessionSort !== opt.id) {
-                this.sessionSort = opt.id;
-                if (this.sessionQuery.trim().length >= 2) this.scheduleSessionSearch(cx);
-                cx.notify();
-              }
-              this.sessionInput.focus();
-            })
-            .child(opt.label);
-        }),
-      );
+    return segmented(t, "sess-sort", {
+      items: [
+        { key: "best", label: "Best match" },
+        { key: "newest", label: "Newest" },
+      ],
+      value: this.sessionSort,
+      cellId: (id) => `sess-sort-${id}`,
+      pick: (id, cx) => {
+        if (this.sessionSort !== id) {
+          this.sessionSort = id;
+          if (this.sessionQuery.trim().length >= 2) this.scheduleSessionSearch(cx);
+          cx.notify();
+        }
+        this.sessionInput.focus();
+      },
+    }).when(dimmed, (el) => el.opacity(0.55));
   }
 
   renderSessionFilterChips(t) {
@@ -4159,32 +3830,20 @@ export default class Pilot extends View {
         : `${this.sessions.length}${this.indexingSessions ? " · indexing…" : ""}`;
 
     const chip = (id, label, active, section, clearKind, agentId = null) =>
-      h_flex()
-        .id(`sess-chip-${id}`)
-        .h(22)
-        .px(8)
-        .gap(5)
-        .flex_none()
-        .items_center()
-        .rounded(999)
-        .cursor_pointer()
-        .text_size(11)
-        .font_medium()
-        .when(active, (el) => el.bg(alpha(t.accent, "22")).text_color(t.accent))
-        .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      filterChip(t, `sess-chip-${id}`, active)
         .on_click((_e, cx) => {
           cx.stop_propagation();
           this.toggleSessionFiltersMode(cx, section);
         })
         .when(Boolean(agentId), (el) => el.child(renderHarnessMark(null, agentId, 12, t.accent)))
         .child(label)
-        .when(!active, (el) => el.child(div().text_size(10).text_color(t.dim).child("▾")))
+        .when(!active, (el) => el.child(div().text_size(TEXT.micro).text_color(t.dim).child("▾")))
         .when(active, (el) =>
           el.child(
             div()
               .id(`sess-chip-clear-${id}`)
               .pl(2)
-              .text_size(11.5)
+              .text_size(TEXT.body)
               .text_color(t.accent)
               .hover((s) => s.text_color(t.foreground))
               .on_click((_e, cx) => {
@@ -4217,13 +3876,13 @@ export default class Pilot extends View {
             el.child(
               div()
                 .id("sess-chip-clear-all")
-                .h(22)
-                .px(7)
+                .h(BADGE.md.h)
+                .px(BADGE.md.px)
                 .flex()
                 .items_center()
-                .rounded(999)
+                .rounded(RADIUS.sm)
                 .cursor_pointer()
-                .text_size(11)
+                .text_size(TEXT.label)
                 .text_color(t.dim)
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
                 .on_click((_e, cx) => {
@@ -4240,18 +3899,9 @@ export default class Pilot extends View {
           .flex_none()
           .items_center()
           .when(relaxed, (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(4)
-                .bg(alpha(t.foreground, "0c"))
-                .text_size(10)
-                .text_color(t.dim)
-                .child("OR fallback"),
-            ),
+            el.child(badge(t, undefined, "OR fallback")),
           )
-          .child(div().text_size(11).text_color(t.dim).child(statusText)),
+          .child(div().text_size(TEXT.label).text_color(t.dim).child(statusText)),
       );
   }
 
@@ -4260,53 +3910,28 @@ export default class Pilot extends View {
     const isQuery = this.sessionQuery.trim().length >= 2;
 
     if ((this.loadingSessions || this.searchingSessions) && !rows.length) {
-      return v_flex()
+      return blank(t, "sess-loading", { icon: `${MOD}/icons/search.svg`, hint: this.searchingSessions ? "Searching transcripts…" : "Loading sessions…" })
         .w_full()
         .flex_none()
-        .h(SESSION_BODY_H)
-        .p(20)
-        .items_center()
-        .justify_center()
-        .text_size(12.5)
-        .text_color(t.dim)
-        .child(this.searchingSessions ? "Searching transcripts…" : "Loading sessions…");
+        .h(SESSION_BODY_H);
     }
 
     if (this.sessionError && !rows.length) {
-      return v_flex()
+      return blank(t, "sess-error", { icon: `${MOD}/icons/info.svg`, color: t.blocked, title: this.sessionError })
         .w_full()
         .flex_none()
-        .h(SESSION_BODY_H)
-        .p(20)
-        .items_center()
-        .justify_center()
-        .text_size(12)
-        .text_color(t.blocked)
-        .child(this.sessionError);
+        .h(SESSION_BODY_H);
     }
 
     if (!rows.length) {
-      return v_flex()
+      return blank(t, "sess-empty", {
+        icon: `${MOD}/icons/search.svg`,
+        title: isQuery ? `No matches for "${this.sessionQuery.trim()}"` : "No recent sessions",
+        hint: 'Try "exact phrase", agent:pi, project:name, days:7, or Tab for filters',
+      })
         .w_full()
         .flex_none()
-        .h(SESSION_BODY_H)
-        .p(24)
-        .gap(8)
-        .items_center()
-        .justify_center()
-        .child(
-          div()
-            .text_size(13)
-            .font_medium()
-            .text_color(t.muted)
-            .child(isQuery ? `No matches for "${this.sessionQuery.trim()}"` : "No recent sessions"),
-        )
-        .child(
-          div()
-            .text_size(11.5)
-            .text_color(t.dim)
-            .child('Try "exact phrase", agent:pi, project:name, days:7, or Tab for filters'),
-        );
+        .h(SESSION_BODY_H);
     }
 
     if (this.sessionIndex < 0 || this.sessionIndex >= rows.length || rows[this.sessionIndex]?.kind === "header") {
@@ -4337,22 +3962,16 @@ export default class Pilot extends View {
             .h(m.h)
             .items_center()
             .justify_between()
-            .child(
-              div()
-                .text_size(10.5)
-                .font_semibold()
-                .text_color(t.dim)
-                .child(row.label),
-            )
+            .child(sectionLabel(t, row.label))
             .when(Boolean(row.clearable), (el) =>
               el.child(
                 div()
                   .id("sess-clear-recent-searches")
                   .px(4)
                   .py(1)
-                  .rounded(4)
+                  .rounded(RADIUS.sm)
                   .cursor_pointer()
-                  .text_size(11)
+                  .text_size(TEXT.label)
                   .text_color(t.dim)
                   .hover((s) => s.text_color(t.foreground))
                   .on_click((_e, cx) => {
@@ -4380,7 +3999,7 @@ export default class Pilot extends View {
             .px(10)
             .gap(8)
             .items_center()
-            .rounded(7)
+            .rounded(RADIUS.lg)
             .cursor_pointer()
             .when(active, (el) => el.bg(t.selected))
             .on_hover((over, cx) => {
@@ -4399,7 +4018,7 @@ export default class Pilot extends View {
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_size(12.5)
+                .text_size(TEXT.body)
                 .text_color(active ? t.foreground : alpha(t.foreground, "cc"))
                 .child(row.query),
             ),
@@ -4431,7 +4050,7 @@ export default class Pilot extends View {
             .px(10)
             .py(5)
             .gap(2)
-            .rounded(8)
+            .rounded(RADIUS.lg)
             .justify_center()
             .cursor_pointer()
             .when(active, (el) => el.bg(t.selected).border_1().border_color(alpha(t.foreground, "14")))
@@ -4460,40 +4079,32 @@ export default class Pilot extends View {
                     .child(
                       isQuery && s.titleSnippet
                         ? this.renderInlineHighlights(t, titleDisplay, {
-                            size: 12.5,
+                            size: TEXT.title,
                             lineHeight: "17px",
                             color: active ? t.foreground : alpha(t.foreground, "e6"),
                             weight: "semibold",
                           })
                         : div()
                             .truncate()
-                            .text_size(12.5)
+                            .text_size(TEXT.title)
+                            .line_height("17px")
                             .font_semibold()
                             .text_color(active ? t.foreground : alpha(t.foreground, "e6"))
                             .child(s.title),
                     ),
                 )
                 .when(Boolean(s.isSubagent), (el) =>
-                  el.child(
-                    div()
-                      .px(5)
-                      .py(1)
-                      .rounded(4)
-                      .flex_none()
-                      .bg(alpha(t.foreground, "0c"))
-                      .text_size(9.5)
-                      .text_color(t.dim)
-                      .child("subagent"),
-                  ),
+                  el.child(badge(t, undefined, "subagent")),
                 )
-                .when(Boolean(age), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(age))),
+                .when(Boolean(age), (el) => el.child(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(age))),
             )
             .child(
               div()
                 .pl(22)
                 .min_w(0)
                 .truncate()
-                .text_size(11)
+                .text_size(TEXT.label)
+                .line_height("15px")
                 .text_color(t.dim)
                 .child(subParts.join(" · ") || s.id.slice(0, 12)),
             ),
@@ -4518,7 +4129,7 @@ export default class Pilot extends View {
             .px(10)
             .py(5)
             .gap(3)
-            .rounded(8)
+            .rounded(RADIUS.lg)
             .justify_center()
             .cursor_pointer()
             .when(active, (el) => el.bg(t.selected).border_1().border_color(alpha(t.foreground, "14")))
@@ -4547,7 +4158,7 @@ export default class Pilot extends View {
                     .overflow_hidden()
                     .child(this.renderHighlightedExcerpt(t, h.snippet)),
                 )
-                .when(Boolean(age), (el) => el.child(div().flex_none().pt(1).text_size(11).text_color(t.dim).child(age))),
+                .when(Boolean(age), (el) => el.child(div().flex_none().pt(1).text_size(TEXT.label).text_color(t.dim).child(age))),
             )
             .child(
               div()
@@ -4555,7 +4166,7 @@ export default class Pilot extends View {
                 .min_w(0)
                 .flex_none()
                 .truncate()
-                .text_size(11)
+                .text_size(TEXT.label)
                 .line_height("16px")
                 .text_color(t.dim)
                 .child(sub),
@@ -4589,15 +4200,11 @@ export default class Pilot extends View {
 
     const renderColRow = (colIdx, row, rowIdx) => {
       if (row.kind === "header") {
-        return div()
+        return sectionLabel(t, row.label)
           .id(`flt-hdr-${colIdx}-${rowIdx}`)
           .pt(rowIdx === 0 ? 4 : 10)
           .pb(4)
-          .px(10)
-          .text_size(10.5)
-          .font_semibold()
-          .text_color(t.dim)
-          .child(row.label);
+          .px(10);
       }
       const selected = this.filterCol === colIdx && this.filterIdx === rowIdx;
       const letter = String(row.label || "?").slice(0, 1).toUpperCase();
@@ -4605,12 +4212,12 @@ export default class Pilot extends View {
 
       return h_flex()
         .id(`flt-row-${colIdx}-${rowIdx}-${row.kind}-${row.value}`)
-        .h(30)
+        .h(ROW.md)
         .px(10)
         .gap(8)
         .items_center()
         .justify_between()
-        .rounded(6)
+        .rounded(RADIUS.md)
         .cursor_pointer()
         .when(selected, (el) => el.bg(t.selected))
         .when(!selected, (el) => el.hover((s) => s.bg(t.hover)))
@@ -4638,14 +4245,14 @@ export default class Pilot extends View {
             .when(row.kind === "project", (el) =>
               el.child(
                 div()
-                  .size(18)
+                  .size(BADGE.sm.h)
                   .flex()
                   .flex_none()
                   .items_center()
                   .justify_center()
-                  .rounded(4)
+                  .rounded(RADIUS.sm)
                   .bg(alpha(badgeBg, "30"))
-                  .text_size(10)
+                  .text_size(TEXT.micro)
                   .font_semibold()
                   .text_color(badgeBg)
                   .child(letter),
@@ -4656,7 +4263,7 @@ export default class Pilot extends View {
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_size(12.5)
+                .text_size(TEXT.body)
                 .font_medium()
                 .text_color(row.active ? t.accent : selected ? t.foreground : alpha(t.foreground, "dd"))
                 .child(row.label),
@@ -4667,8 +4274,8 @@ export default class Pilot extends View {
             .gap(6)
             .flex_none()
             .items_center()
-            .child(div().text_size(11).text_color(t.dim).child(String(row.count)))
-            .when(row.active, (el) => el.child(div().text_size(12).font_semibold().text_color(t.accent).child("✓"))),
+            .child(div().text_size(TEXT.label).text_color(t.dim).child(String(row.count)))
+            .when(row.active, (el) => el.child(div().text_size(TEXT.body).font_semibold().text_color(t.accent).child("✓"))),
         );
     };
 
@@ -4706,7 +4313,7 @@ export default class Pilot extends View {
                   ? rightRows.map((r, i) => renderColRow(1, r, i))
                   : [
                       renderColRow(1, rightRows[0], 0),
-                      div().px(10).py(8).text_size(12).text_color(t.dim).child("No projects indexed yet"),
+                      div().px(10).py(8).text_size(TEXT.body).text_color(t.dim).child("No projects indexed yet"),
                     ],
               ),
           ),
@@ -4727,7 +4334,7 @@ export default class Pilot extends View {
               .gap(6)
               .px(6)
               .py(3)
-              .rounded(5)
+              .rounded(RADIUS.md)
               .items_center()
               .cursor_pointer()
               .when(!hasAny, (el) => el.opacity(0.45))
@@ -4737,28 +4344,15 @@ export default class Pilot extends View {
                 this.clearSessionFiltersOrQuery(cx);
                 this.sessionInput.focus();
               })
-              .child(div().text_size(12).text_color(t.muted).child("× Clear filters"))
+              .child(div().text_size(TEXT.body).text_color(t.muted).child("× Clear filters"))
               .child(keycap(t, "⇧⌘⌫")),
           )
           .child(
-            div()
-              .id("flt-done-btn")
-              .px(8)
-              .py(3)
-              .rounded(5)
-              .cursor_pointer()
-              .bg(alpha(t.foreground, "0c"))
-              .text_size(11)
-              .font_medium()
-              .text_color(t.foreground)
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.sessionViewMode = "results";
-                this.sessionInput.focus();
-                cx.notify();
-              })
-              .child("Show results"),
+            action(t, "flt-done-btn", { text: "Show results" }, (cx) => {
+              this.sessionViewMode = "results";
+              this.sessionInput.focus();
+              cx.notify();
+            }),
           ),
       );
   }
@@ -4766,7 +4360,7 @@ export default class Pilot extends View {
   renderSessionPreview(t) {
     const sess = this.sessionPreview?.session || this.sessionPreviewTarget;
     if (!sess) {
-      return v_flex().w_full().flex_none().h(SESSION_BODY_H).items_center().justify_center().text_color(t.dim).child("No session selected");
+      return blank(t, "preview-empty", { icon: `${MOD}/icons/search.svg`, hint: "No session selected" }).w_full().flex_none().h(SESSION_BODY_H);
     }
     const argv = this.sessionPreview?.session?.resumeArgv ?? resumeArgv(sess) ?? [];
     const cmdPreview = argv
@@ -4798,24 +4392,11 @@ export default class Pilot extends View {
               .min_w(0)
               .flex_1()
               .child(
-                div()
-                  .id("preview-back-btn")
-                  .px(6)
-                  .py(2)
-                  .rounded(5)
-                  .flex_none()
-                  .cursor_pointer()
-                  .bg(alpha(t.foreground, "0a"))
-                  .text_size(11)
-                  .text_color(t.muted)
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.sessionViewMode = "results";
-                    this.sessionInput.focus();
-                    cx.notify();
-                  })
-                  .child("← Back"),
+                action(t, "preview-back-btn", { variant: "ghost", text: "← Back" }, (cx) => {
+                  this.sessionViewMode = "results";
+                  this.sessionInput.focus();
+                  cx.notify();
+                }),
               )
               .child(renderHarnessMark(null, sess.agent, 14, t.muted))
               .child(
@@ -4823,7 +4404,7 @@ export default class Pilot extends View {
                   .flex_1()
                   .min_w(0)
                   .truncate()
-                  .text_size(13.5)
+                  .text_size(TEXT.title)
                   .font_semibold()
                   .text_color(t.foreground)
                   .child(sess.title || sess.id),
@@ -4832,7 +4413,7 @@ export default class Pilot extends View {
           .child(
             div()
               .flex_none()
-              .text_size(11)
+              .text_size(TEXT.label)
               .text_color(t.dim)
               .child([shortCwd, sess.branch, age].filter(Boolean).join(" · ")),
           ),
@@ -4844,18 +4425,18 @@ export default class Pilot extends View {
           .gap(8)
           .flex_none()
           .items_center()
-          .rounded(6)
+          .rounded(RADIUS.md)
           .bg(alpha(t.foreground, "08"))
           .border_1()
           .border_color(alpha(t.foreground, "10"))
-          .child(div().text_size(10).font_semibold().text_color(t.dim).child("RUNS"))
-          .child(mono(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.accent).child(cmdPreview || "—"))),
+          .child(div().text_size(TEXT.micro).font_semibold().text_color(t.dim).child("RUNS"))
+          .child(mono(div().flex_1().min_w(0).truncate().text_size(TEXT.label).font_medium().text_color(t.accent).child(cmdPreview || "—"))),
       )
       .child(
         this.sessionPreviewLoading
-          ? v_flex().flex_1().items_center().justify_center().text_size(12).text_color(t.dim).child("Loading turns…")
+          ? v_flex().flex_1().items_center().justify_center().text_size(TEXT.body).text_color(t.dim).child("Loading turns…")
           : this.sessionPreview?.error
-            ? v_flex().flex_1().p(12).text_size(12).text_color(t.blocked).child(this.sessionPreview.error)
+            ? v_flex().flex_1().p(12).text_size(TEXT.body).text_color(t.blocked).child(this.sessionPreview.error)
             : v_flex()
                 .id("session-preview-turns")
                 .flex_1()
@@ -4870,7 +4451,7 @@ export default class Pilot extends View {
                           .id(`preview-turn-${m.msgIdx}-${idx}`)
                           .p(9)
                           .gap(4)
-                          .rounded(7)
+                          .rounded(RADIUS.lg)
                           .bg(m.isAnchor ? alpha(t.accent, "14") : alpha(t.foreground, "06"))
                           .border_1()
                           .border_color(m.isAnchor ? alpha(t.accent, "55") : alpha(t.foreground, "0e"))
@@ -4885,37 +4466,27 @@ export default class Pilot extends View {
                                   .items_center()
                                   .child(
                                     div()
-                                      .text_size(10.5)
+                                      .text_size(TEXT.label)
                                       .font_semibold()
                                       .text_color(m.role === "user" ? t.accent : t.muted)
                                       .child(m.role === "user" ? "USER" : "ASSISTANT"),
                                   )
-                                  .child(div().text_size(10.5).text_color(t.dim).child(`#${m.msgIdx}`))
+                                  .child(div().text_size(TEXT.label).text_color(t.dim).child(`#${m.msgIdx}`))
                                   .when(Boolean(m.isAnchor), (el) =>
-                                    el.child(
-                                      div()
-                                        .px(5)
-                                        .py(1)
-                                        .rounded(4)
-                                        .bg(alpha(t.accent, "28"))
-                                        .text_size(9.5)
-                                        .font_semibold()
-                                        .text_color(t.accent)
-                                        .child("MATCH"),
-                                    ),
+                                    el.child(badge(t, undefined, "MATCH", { color: t.accent, strong: true })),
                                   ),
                               )
-                              .child(div().text_size(10.5).text_color(t.dim).child(formatRelativeAge(m.ts))),
+                              .child(div().text_size(TEXT.label).text_color(t.dim).child(formatRelativeAge(m.ts))),
                           )
                           .child(
                             div()
-                              .text_size(12)
+                              .text_size(TEXT.body)
                               .line_height("17px")
                               .text_color(alpha(t.foreground, "dd"))
                               .child(m.text),
                           ),
                       )
-                    : [div().p(12).text_size(12).text_color(t.dim).child("No indexed turns for this session.")],
+                    : [div().p(12).text_size(TEXT.body).text_color(t.dim).child("No indexed turns for this session.")],
                 ),
       )
       .child(
@@ -4926,7 +4497,7 @@ export default class Pilot extends View {
           .pt(2)
           .child(
             div()
-              .text_size(11)
+              .text_size(TEXT.label)
               .text_color(t.dim)
               .child(
                 range && msgs.length
@@ -4939,42 +4510,14 @@ export default class Pilot extends View {
               .gap(6)
               .items_center()
               .child(
-                div()
-                  .id("preview-open-tab")
-                  .px(9)
-                  .py(4)
-                  .rounded(5)
-                  .bg(t.solid)
-                  .cursor_pointer()
-                  .text_size(11)
-                  .font_medium()
-                  .text_color(t.solid_foreground)
-                  .hover((s) => s.opacity(0.88))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.resumeCurrentSession("tab", cx);
-                  })
-                  .child("Open tab"),
+                action(t, "preview-open-tab", { variant: "primary", text: "Open tab" }, (cx) => {
+                  this.resumeCurrentSession("tab", cx);
+                }),
               )
               .child(
-                div()
-                  .id("preview-open-split")
-                  .px(9)
-                  .py(4)
-                  .rounded(5)
-                  .bg(t.raised)
-                  .border_1()
-                  .border_color(t.input)
-                  .cursor_pointer()
-                  .text_size(11)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .hover((s) => s.opacity(0.85))
-                  .on_click((_e, cx) => {
-                    cx.stop_propagation();
-                    this.resumeCurrentSession("split", cx);
-                  })
-                  .child("Split"),
+                action(t, "preview-open-split", { text: "Split" }, (cx) => {
+                  this.resumeCurrentSession("split", cx);
+                }),
               ),
           ),
       );
@@ -5016,7 +4559,7 @@ export default class Pilot extends View {
           .border_b(1)
           .border_color(alpha(t.foreground, "10"))
           .child(svg(`${MOD}/icons/search.svg`).size(15).flex_none().text_color(t.dim))
-          .child(Input.new(this.sessionInput).flex_1().h_full().text_size(13).text_color(t.foreground))
+          .child(Input.new(this.sessionInput).flex_1().h_full().text_size(TEXT.title).text_color(t.foreground))
           .child(this.renderSortToggle(t)),
       )
       .child(this.renderSessionFilterChips(t))
@@ -5056,7 +4599,7 @@ export default class Pilot extends View {
           .items_center()
           .border_b(1)
           .border_color(alpha(t.foreground, "10"))
-          .child(Input.new(this.handoffInput).flex_1().h_full().text_size(13).text_color(t.foreground)),
+          .child(Input.new(this.handoffInput).flex_1().h_full().text_size(TEXT.title).text_color(t.foreground)),
       )
       .child(
         h_flex()
@@ -5067,28 +4610,16 @@ export default class Pilot extends View {
           .items_center()
           .border_b(1)
           .border_color(alpha(t.foreground, "0d"))
-          .children(
-            HANDOFF_TARGETS.map((id) => {
-              const active = id === this.handoffTarget;
-              return h_flex()
-                .id(`handoff-target-${id}`)
-                .h(22)
-                .px(8)
-                .gap(4)
-                .flex_none()
-                .items_center()
-                .rounded(999)
-                .cursor_pointer()
-                .text_size(11)
-                .font_medium()
-                .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-                .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-                .on_click((_e, cx) => {
-                  this.handoffTarget = id;
-                  this.handoffInput.focus();
-                  cx.notify();
-                })
-                .child(AGENTS[id]?.label ?? id);
+          .child(
+            segmented(t, "handoff-targets", {
+              items: HANDOFF_TARGETS.map((id) => ({ key: id, label: AGENTS[id]?.label ?? id })),
+              value: this.handoffTarget,
+              cellId: (id) => `handoff-target-${id}`,
+              pick: (id, cx) => {
+                this.handoffTarget = id;
+                this.handoffInput.focus();
+                cx.notify();
+              },
             }),
           ),
       )
@@ -5098,14 +4629,10 @@ export default class Pilot extends View {
           .min_h(0)
           .p(16)
           .gap(8)
-          .text_size(12)
+          .text_size(TEXT.body)
           .text_color(this.handoffError ? t.blocked : t.muted)
           .child(status),
       );
-  }
-
-  settingsPill(t, id, label, tone, bg) {
-    return div().id(id).px(7).py(2).rounded(999).flex_none().text_size(10.5).font_medium().bg(bg).text_color(tone).child(label);
   }
 
   renderSettingsTabs(t) {
@@ -5118,31 +4645,20 @@ export default class Pilot extends View {
       .items_center()
       .border_b(1)
       .border_color(alpha(t.foreground, "0d"))
-      .children(
-        SETTINGS_TABS.map(({ id, label }) => {
-          const active = id === this.settingsTab;
-          const overrides = Object.keys(data?.[id].userOverrides ?? {}).length;
-          return h_flex()
-            .id(`settings-tab-${id}`)
-            .h(24)
-            .px(10)
-            .gap(6)
-            .flex_none()
-            .items_center()
-            .rounded(999)
-            .cursor_pointer()
-            .text_size(11.5)
-            .font_medium()
-            .when(active, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-            .when(!active, (el) => el.bg(alpha(t.foreground, "0a")).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .on_click((_e, cx) => this.showSettingsTab(id, cx))
-            .child(label)
-            .when(overrides > 0, (el) => el.child(div().text_size(10).opacity(0.7).child(`${overrides} changed`)));
+      .child(
+        segmented(t, "settings-tabs", {
+          items: SETTINGS_TABS.map(({ id, label }) => {
+            const overrides = Object.keys(data?.[id].userOverrides ?? {}).length;
+            return { key: id, label: overrides > 0 ? `${label} · ${overrides} changed` : label };
+          }),
+          value: this.settingsTab,
+          cellId: (id) => `settings-tab-${id}`,
+          pick: (id, cx) => this.showSettingsTab(id, cx),
         }),
       )
       .child(div().flex_1())
       .when(this.settingsTab === "compaction" && Boolean(data?.compaction.hasProjectOverride), (el) =>
-        el.child(this.settingsPill(t, "settings-project", "Project settings override some values", t.blocked, alpha(t.blocked, "1c"))),
+        el.child(badge(t, "settings-project", "Project settings override some values", { size: "md", color: t.blocked, strong: true })),
       );
   }
 
@@ -5150,10 +4666,10 @@ export default class Pilot extends View {
   renderSettingsRow(t, { id, active, label, value, description, chosen = false, onHover, onClick }) {
     return h_flex()
       .id(id)
-      .h(31)
+      .h(ROW.lg)
       .px(10)
       .gap(12)
-      .rounded(6)
+      .rounded(RADIUS.md)
       .items_center()
       .flex_none()
       .cursor_pointer()
@@ -5163,23 +4679,23 @@ export default class Pilot extends View {
       })
       .on_click((_e, cx) => onClick(cx))
       .child(div().w(170).flex_none().truncate().font_medium().text_color(active ? t.foreground : alpha(t.foreground, "e6")).child(label))
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(description ?? ""))
+      .child(div().flex_1().min_w(0).truncate().text_size(TEXT.body).text_color(t.muted).child(description ?? ""))
       .when(Boolean(value), (el) =>
         el.child(
           mono(
             div()
               .max_w(440)
-              .px(7)
+              .px(BADGE.md.px)
               .py(1)
-              .rounded(4)
+              .rounded(RADIUS.sm)
               .truncate()
-              .text_size(11)
+              .text_size(TEXT.label)
               .bg(active ? alpha(t.accent, "22") : alpha(t.foreground, "0a"))
               .text_color(active ? t.accent : t.muted),
           ).child(value),
         ),
       )
-      .when(chosen, (el) => el.child(div().flex_none().text_size(10).text_color(t.accent).child("●")));
+      .when(chosen, (el) => el.child(div().flex_none().text_size(TEXT.micro).text_color(t.accent).child("●")));
   }
 
   renderSettingsDialog(t, dialog) {
@@ -5205,13 +4721,12 @@ export default class Pilot extends View {
         this.confirmSettings(cx);
       })
       .on_key_down((e, cx) => this.handleSettingsKey(e, cx))
-      .child(div().px(16).pt(10).pb(4).flex_none().text_size(12).font_semibold().text_color(t.foreground).child((picker ?? input).title));
-    const field = (el) => el.mx(14).px(8).flex_none().rounded(6).border(1).border_color(alpha(t.foreground, "1c"));
+      .child(div().px(16).pt(10).pb(4).flex_none().text_size(TEXT.body).font_semibold().text_color(t.foreground).child((picker ?? input).title));
     if (input?.multiline) {
-      return column.child(field(v_flex()).h(300).py(6).child(Textarea.new(this.settingsTextarea).size_full().text_size(12.5).text_color(t.foreground)));
+      return column.child(v_flex().mx(14).px(8).flex_none().rounded(RADIUS.md).border(1).border_color(alpha(t.foreground, "1c")).h(300).py(6).child(Textarea.new(this.settingsTextarea).size_full().text_size(TEXT.body).text_color(t.foreground)));
     }
-    if (!picker?.menu) column.child(field(h_flex()).h(32).items_center().child(Input.new(this.settingsInput).flex_1().h_full().text_size(13).text_color(t.foreground)));
-    if (input) return column.child(div().px(16).py(8).text_size(12).text_color(t.dim).child(input.hint));
+    if (!picker?.menu) column.child(div().px(14).flex_none().child(field(t, "settings-field", { focused: true }).child(Input.new(this.settingsInput).flex_1().h_full().text_size(TEXT.title).text_color(t.foreground))));
+    if (input) return column.child(div().px(16).py(8).text_size(TEXT.body).text_color(t.dim).child(input.hint));
 
     const options = this.settingsOptions(dialog);
     return column.child(
@@ -5239,7 +4754,7 @@ export default class Pilot extends View {
                   },
                   onClick: (cx) => this.applySettingsEffect(option.effect, cx),
                 }))
-            : [div().px(10).py(8).text_size(12).text_color(t.dim).child(picker.custom ? "No match. Type a full provider/model to use it." : "No match")],
+            : [div().px(10).py(8).text_size(TEXT.body).text_color(t.dim).child(picker.custom ? "No match. Type a full provider/model to use it." : "No match")],
         ),
     );
   }
@@ -5278,7 +4793,7 @@ export default class Pilot extends View {
             })),
         );
     const empty = () =>
-      v_flex().flex_1().min_h(0).items_center().justify_center().text_size(12).text_color(t.dim).child(this.settingsNotice ? "Settings unavailable" : "Loading settings…");
+      blank(t, "settings-empty", { icon: `${MOD}/icons/info.svg`, hint: this.settingsNotice ? "Settings unavailable" : "Loading settings…", inline: true });
 
     return v_flex()
       .flex_1()
@@ -5293,7 +4808,7 @@ export default class Pilot extends View {
           .items_center()
           .border_t(1)
           .border_color(alpha(t.foreground, "0d"))
-          .text_size(11.5)
+          .text_size(TEXT.body)
           .line_height("16px")
           .text_color(this.settingsNotice ? t.foreground : t.dim)
           .child(div().flex_1().min_w(0).child(help)),
@@ -5393,7 +4908,7 @@ export default class Pilot extends View {
       .border_t(1)
       .border_color(alpha(t.foreground, "10"))
       .bg(alpha(t.foreground, "05"))
-      .text_size(11.5)
+      .text_size(TEXT.body)
       .text_color(t.muted)
       .child(
         h_flex()
@@ -5411,7 +4926,7 @@ export default class Pilot extends View {
       )
       .child(
         div()
-          .text_size(11)
+          .text_size(TEXT.label)
           .text_color(t.dim)
           .child("⌘⇧K"),
       );
@@ -5436,12 +4951,12 @@ export default class Pilot extends View {
       })
       .size_full()
       .min_h(0)
-      .rounded(16)
+      .rounded(RADIUS.xl)
       .border(1)
       .border_color(t.border)
       .bg(t.popover)
       .shadow_2xl()
-      .text_size(13)
+      .text_size(TEXT.title)
       .line_height("18px")
       .when(isMenu || isModels || (isSettings && this.settingsTakesKeys()), (el) =>
         el.track_focus(this.menuFocus).key_context("PilotList").on_key_down((e, cx) => onListKey.call(this, e, cx)),

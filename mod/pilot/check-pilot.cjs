@@ -73,11 +73,11 @@ async function loadPilotView() {
   const constants = (names, value) => names.map((n) => `export const ${n} = () => (${value});`).join("\n");
   const host = {
     "gpui-kit": "export class View {}\nconst e = globalThis.__recordElement;\nexport { e as div, e as image, e as svg };",
-    "gpui-base": `const e = globalThis.__recordElement;\nconst c = { new: e, markdown: e };\nexport { e as h_flex, e as v_flex, c as Input, c as InputState, c as ScrollHandle, c as Textarea, c as TextareaState, c as TextView };`,
+    "gpui-base": `const e = globalThis.__recordElement;\nconst c = { new: e, markdown: e };\nexport { e as h_flex, e as v_flex, c as Input, c as InputState, c as ScrollHandle, c as Popup, c as Textarea, c as TextareaState, c as TextView };`,
     herdr: [
-      constants(["agents", "panes", "spaces", "terminals"], "[]"),
+      constants(["agents", "keys", "panes", "spaces", "terminals"], "[]"),
       constants(["settings", "props", "shared"], "{}"),
-      constants(["focused"], "null"),
+      constants(["focused", "window"], "null"),
       constants(["checking"], "true"),
       constants(["theme"], 'new Proxy({}, { get: () => "#000000" })'),
       ...["exec", "hc", "home", "appHome", "readTextFile", "writeTextFile", "run", "notify", "closeOverlay", "nextCommand"]
@@ -1448,6 +1448,73 @@ async function main() {
     assert.equal(block.length, 3);
     for (const [, , handler] of block) handler({}, cx);
     assert.deepEqual([focused, stops], [3, 6], "stops the press without moving focus");
+  });
+
+  test("Chips, segments and buttons keep their clicks, and Chats filter chips have 4px corners", () => {
+    const cx = { notify() {}, spawn() {}, stop_propagation() { cx.stops++; }, stops: 0 };
+    const find = (el, id) => {
+      if (!el?.calls) return null;
+      if (el.calls.some(([m, v]) => m === "id" && v === id)) return el;
+      for (const [m, arg] of el.calls) {
+        const hit = m === "child" ? find(arg, id) : m === "children" ? arg.map((c) => find(c, id)).find(Boolean) : null;
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const arg = (el, method) => el.calls.findLast(([m]) => m === method)?.[1];
+    const did = [];
+    const popup = Object.create(view);
+    for (const name of ["sessionInput", "handoffInput", "input"]) popup[name] = { focus() { did.push(name); } };
+    for (const name of ["toggleSessionFiltersMode", "refreshSessionsAfterFilterChange", "resumeCurrentSession", "showSettingsTab", "toggleSkillUserOnly", "cycleSkillSort", "enterSkillDetail", "insertSkill", "sendSkill", "openInEditor", "openInFiles"]) popup[name] = () => did.push(name);
+    const click = (id, expected) => {
+      did.length = 0;
+      const stops = cx.stops;
+      const el = find(popup.render(), id);
+      assert.ok(el, id);
+      assert.equal(el.calls.filter(([m]) => m === "on_click").length, 1, id);
+      arg(el, "on_click")({}, cx);
+      assert.deepEqual(did, expected, id);
+      assert.ok(cx.stops > stops, `${id} stops its click`);
+    };
+
+    const session = { key: "pi:/a.jsonl", id: "a", agent: "pi", title: "Alpha", file: "/a.jsonl", cwd: "/w", updatedAt: 1 };
+    Object.assign(popup, { mode: "sessions", sessionViewMode: "results", sessionSort: "best", sessionQuery: "", sessions: [session], sessionFilters: { ...model.EMPTY_SESSION_FILTERS, agent: "pi" } });
+    for (const id of ["sess-chip-agent", "sess-chip-project", "sess-chip-days", "sess-chip-clear-all"]) assert.equal(arg(find(popup.render(), id), "rounded"), 4, id);
+    click("sess-chip-agent", ["toggleSessionFiltersMode"]);
+    click("sess-chip-clear-agent", ["refreshSessionsAfterFilterChange"]);
+    assert.ok(!popup.sessionFilters.agent);
+    click("sess-sort-newest", ["sessionInput"]);
+    assert.equal(popup.sessionSort, "newest");
+    popup.sessionViewMode = "filters";
+    click("flt-done-btn", ["sessionInput"]);
+    assert.equal(popup.sessionViewMode, "results");
+    Object.assign(popup, { sessionViewMode: "preview", sessionPreviewTarget: session });
+    click("preview-open-tab", ["resumeCurrentSession"]);
+    click("preview-open-split", ["resumeCurrentSession"]);
+    click("preview-back-btn", ["sessionInput"]);
+
+    Object.assign(popup, { mode: "handoff", handoffTarget: "pi" });
+    click("handoff-target-codex", ["handoffInput"]);
+    assert.equal(popup.handoffTarget, "codex");
+    popup.mode = "compaction-settings";
+    click("settings-tab-handoff", ["showSettingsTab"]);
+
+    const skill = { name: "x", path: "/x/SKILL.md", scope: "global" };
+    Object.assign(popup, { mode: "picker", showSkillInfo: false, skillIndex: 0, filteredSkills: () => [skill] });
+    click("skill-sort-pill", ["cycleSkillSort", "input"]);
+    click("skill-user-only-pill", ["toggleSkillUserOnly", "input"]);
+    click("read-skill-btn", ["enterSkillDetail"]);
+    click("edit-skill-btn", ["openInEditor"]);
+    click("open-skill-btn", ["openInFiles"]);
+    click("skill-info-btn", ["input"]);
+    assert.equal(popup.showSkillInfo, true);
+    click("skill-info-close", ["input"]);
+    assert.equal(popup.showSkillInfo, false);
+    Object.assign(popup, { mode: "skill-detail", detailSkill: skill, detailBlocks: ["text"] });
+    click("detail-insert-btn", ["insertSkill"]);
+    click("detail-send-btn", ["sendSkill"]);
+    click("detail-edit-btn", ["openInEditor"]);
+    click("detail-open-btn", ["openInFiles"]);
   });
 
   test("Raw Tab is consumed in every session view", () => {
